@@ -1,0 +1,138 @@
+{
+  "entities": {
+    "DailyForecastRecord": {
+      "title": "DailyForecastRecord",
+      "description": "Permanent Pre-London D1 market direction snapshot with immutable baseline, London-New York monitoring log, and End-of-Day evaluation.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "instrument": {
+          "type": "string",
+          "enum": ["XAUUSD", "BTCUSDT"],
+          "description": "Allowed instrument (strictly XAUUSD or BTCUSDT)."
+        },
+        "tradingDate": {
+          "type": "string",
+          "description": "Trading date in YYYY-MM-DD format.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "sessionBoundary": {
+          "type": "string",
+          "enum": ["COMEX_NY", "UTC_00"],
+          "description": "Consistent daily boundary definition."
+        },
+        "preLondonSnapshot": {
+          "type": "object",
+          "description": "Immutable Pre-London D1 forecast snapshot.",
+          "properties": {
+            "direction": {
+              "type": "string",
+              "enum": ["BULLISH", "BEARISH", "NEUTRAL", "INSUFFICIENT_DATA"]
+            },
+            "rangeLow": { "type": "number" },
+            "rangeHigh": { "type": "number" },
+            "invalidationLevel": { "type": "number" },
+            "calibratedProbability": { "type": "number" },
+            "anchorPrice": { "type": "number" },
+            "dataCompletenessPct": { "type": "number" },
+            "priceResponseState": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "factorsSummary": {
+              "type": "string",
+              "maxLength": 500
+            },
+            "lockedAtIso": {
+              "type": "string",
+              "maxLength": 40
+            }
+          }
+        },
+        "monitoringUpdates": {
+          "type": "array",
+          "description": "Bounded list (max 10) of London-NY session monitoring observations."
+        },
+        "eodEvaluation": {
+          "type": "object",
+          "description": "End-of-Day evaluation record comparing actual outcome against Pre-London snapshot and baselines."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["LOCKED_PRE_LONDON", "MONITORING_LDN_NY", "EVALUATED_EOD"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "instrument",
+        "tradingDate",
+        "sessionBoundary",
+        "preLondonSnapshot",
+        "monitoringUpdates",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BridgeConfig": {
+      "title": "BridgeConfig",
+      "description": "User-selected data source architecture for Gold and BTC plus backtest cost assumptions.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "goldPrimarySource": {
+          "type": "string",
+          "enum": ["COMEX_PRIMARY", "MT5_PRIMARY"]
+        },
+        "btcPrimarySource": {
+          "type": "string",
+          "enum": ["BINANCE_SPOT_PERP", "MT5_PRIMARY", "MULTI_EXCHANGE_MT5"]
+        },
+        "spreadCostBps": { "type": "number" },
+        "slippageCostBps": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "goldPrimarySource",
+        "btcPrimarySource",
+        "spreadCostBps",
+        "slippageCostBps",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/forecasts/{forecastId}": {
+      "schema": { "$ref": "#/entities/DailyForecastRecord" },
+      "description": "Permanent Pre-London D1 predictions and EOD evaluations owned by authenticated traders."
+    },
+    "/bridgeConfigs/{userId}": {
+      "schema": { "$ref": "#/entities/BridgeConfig" },
+      "description": "Per-user data source selection and backtest execution cost parameters."
+    }
+  }
+}

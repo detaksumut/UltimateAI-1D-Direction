@@ -1,0 +1,251 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidPreLondonSnapshot(snap) {
+      return snap is map
+        && snap.keys().hasAll([
+          'direction',
+          'rangeLow',
+          'rangeHigh',
+          'invalidationLevel',
+          'calibratedProbability',
+          'anchorPrice',
+          'dataCompletenessPct',
+          'priceResponseState',
+          'factorsSummary',
+          'lockedAtIso'
+        ])
+        && snap.keys().hasOnly([
+          'direction',
+          'rangeLow',
+          'rangeHigh',
+          'invalidationLevel',
+          'calibratedProbability',
+          'anchorPrice',
+          'dataCompletenessPct',
+          'priceResponseState',
+          'factorsSummary',
+          'lockedAtIso'
+        ])
+        && snap.direction in ['BULLISH', 'BEARISH', 'NEUTRAL', 'INSUFFICIENT_DATA']
+        && snap.rangeLow is number
+        && snap.rangeHigh is number
+        && snap.invalidationLevel is number
+        && snap.calibratedProbability is number
+        && snap.calibratedProbability >= 0
+        && snap.calibratedProbability <= 100
+        && snap.anchorPrice is number
+        && snap.dataCompletenessPct is number
+        && snap.dataCompletenessPct >= 0
+        && snap.dataCompletenessPct <= 100
+        && snap.priceResponseState is string
+        && snap.priceResponseState.size() <= 64
+        && snap.factorsSummary is string
+        && snap.factorsSummary.size() <= 500
+        && snap.lockedAtIso is string
+        && snap.lockedAtIso.size() <= 40;
+    }
+
+    function isValidEodEvaluation(ev) {
+      return ev is map
+        && ev.keys().hasAll([
+          'actualClosePrice',
+          'actualHigh',
+          'actualLow',
+          'directionCorrect',
+          'rangeHit',
+          'invalidated',
+          'baselineD1Correct',
+          'baselineH4Correct',
+          'brierScore',
+          'netPnlAfterCosts',
+          'evaluatedAtIso'
+        ])
+        && ev.keys().hasOnly([
+          'actualClosePrice',
+          'actualHigh',
+          'actualLow',
+          'directionCorrect',
+          'rangeHit',
+          'invalidated',
+          'baselineD1Correct',
+          'baselineH4Correct',
+          'brierScore',
+          'netPnlAfterCosts',
+          'evaluatedAtIso'
+        ])
+        && ev.actualClosePrice is number
+        && ev.actualHigh is number
+        && ev.actualLow is number
+        && ev.directionCorrect is bool
+        && ev.rangeHit is bool
+        && ev.invalidated is bool
+        && ev.baselineD1Correct is bool
+        && ev.baselineH4Correct is bool
+        && ev.brierScore is number
+        && ev.netPnlAfterCosts is number
+        && ev.evaluatedAtIso is string
+        && ev.evaluatedAtIso.size() <= 40;
+    }
+
+    function isValidForecast(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'instrument',
+          'tradingDate',
+          'sessionBoundary',
+          'preLondonSnapshot',
+          'monitoringUpdates',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'instrument',
+          'tradingDate',
+          'sessionBoundary',
+          'preLondonSnapshot',
+          'monitoringUpdates',
+          'eodEvaluation',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.instrument in ['XAUUSD', 'BTCUSDT']
+        && data.tradingDate is string
+        && data.tradingDate.size() == 10
+        && data.tradingDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.sessionBoundary in ['COMEX_NY', 'UTC_00']
+        && isValidPreLondonSnapshot(data.preLondonSnapshot)
+        && data.monitoringUpdates is list
+        && data.monitoringUpdates.size() <= 10
+        && (data.monitoringUpdates.size() == 0 || data.monitoringUpdates[0] is map)
+        && (!('eodEvaluation' in data) || isValidEodEvaluation(data.eodEvaluation))
+        && data.status in ['LOCKED_PRE_LONDON', 'MONITORING_LDN_NY', 'EVALUATED_EOD']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBridgeConfig(data) {
+      return data.keys().hasAll([
+          'userId',
+          'goldPrimarySource',
+          'btcPrimarySource',
+          'spreadCostBps',
+          'slippageCostBps',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'goldPrimarySource',
+          'btcPrimarySource',
+          'spreadCostBps',
+          'slippageCostBps',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.goldPrimarySource in ['COMEX_PRIMARY', 'MT5_PRIMARY']
+        && data.btcPrimarySource in ['BINANCE_SPOT_PERP', 'MT5_PRIMARY', 'MULTI_EXCHANGE_MT5']
+        && data.spreadCostBps is number
+        && data.spreadCostBps >= 0
+        && data.spreadCostBps <= 500
+        && data.slippageCostBps is number
+        && data.slippageCostBps >= 0
+        && data.slippageCostBps <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /forecasts/{forecastId} {
+      allow get: if isSignedIn()
+        && isValidId(forecastId)
+        && (
+          (resource == null && forecastId.matches('^' + request.auth.uid + '_[A-Z0-9]+_[0-9]{4}-[0-9]{2}-[0-9]{2}$'))
+          || (resource != null && existing().ownerId == request.auth.uid)
+        );
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(forecastId)
+        && isValidForecast(incoming())
+        && incoming().status == 'LOCKED_PRE_LONDON'
+        && incoming().monitoringUpdates.size() == 0
+        && !('eodEvaluation' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(forecastId)
+        && isValidForecast(incoming())
+        && existing().ownerId == request.auth.uid
+        && existing().status != 'EVALUATED_EOD'
+        && incoming().ownerId == existing().ownerId
+        && incoming().instrument == existing().instrument
+        && incoming().tradingDate == existing().tradingDate
+        && incoming().sessionBoundary == existing().sessionBoundary
+        && incoming().preLondonSnapshot == existing().preLondonSnapshot
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().status == 'MONITORING_LDN_NY'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['monitoringUpdates', 'status', 'updatedAt']))
+          ||
+          (incoming().status == 'EVALUATED_EOD'
+            && 'eodEvaluation' in incoming()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['eodEvaluation', 'status', 'updatedAt']))
+        );
+      allow delete: if isSignedIn() && isValidId(forecastId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /bridgeConfigs/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidBridgeConfig(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidBridgeConfig(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'goldPrimarySource',
+          'btcPrimarySource',
+          'spreadCostBps',
+          'slippageCostBps',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+  }
+}

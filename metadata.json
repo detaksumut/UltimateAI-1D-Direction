@@ -1,0 +1,8 @@
+{
+  "name": "UltimateAI — JINI Daily Market Direction",
+  "description": "Sistem intelijen pasar D1 untuk XAUUSD (Gold) dan BTCUSDT (Bitcoin) dengan panel dua sinyal independen: SMC Signal dan Trade 1D Signal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
