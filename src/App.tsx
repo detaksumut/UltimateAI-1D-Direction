@@ -15,6 +15,7 @@ import {
 } from './lib/firebase';
 import { computeSmcSignal } from './lib/engines/smcEngine';
 import {
+  getInstrumentTradingDayContext,
   loadDailyDirectionSession,
   reconcileTrade1DWithSession,
   saveDailyDirectionSession,
@@ -329,7 +330,20 @@ function TerminalWorkspace() {
     });
   }, [payload, feedHealth]);
 
-  const todayKey = new Date().toISOString().slice(0, 10);
+  const todayKey = useMemo(() => {
+    if (!payload) return new Date().toISOString().slice(0, 10);
+    return getInstrumentTradingDayContext(
+      instrument,
+      payload.dailyCandles,
+      payload.m15Candles.length > 0 ? payload.m15Candles : payload.h1Candles,
+      nowClockMs,
+      {
+        marketStatus: payload.marketStatus,
+        lastMarketTimeIso: payload.lastMarketTimeIso,
+        sourceLabel: payload.sourceLabel,
+      }
+    ).tradingDate;
+  }, [instrument, payload, nowClockMs]);
   const sessionStorageKey = `${instrument}_${todayKey}`;
 
   useEffect(() => {
@@ -447,11 +461,12 @@ function TerminalWorkspace() {
     setIsLocking(true);
     setLockMessage(null);
     try {
-      const factorsSummary = `S_D1=${trade1d.initialCompositeScore ?? trade1d.compositeScore} | ` +
-        trade1d.pillars
-          .map((p) => `${p.id}(w=${p.weightPct},q=${p.qualityFactor}):${p.score ?? 'NA'}`)
+      const factorsSummary =
+        `S_Daily=${trade1d.initialCompositeScore ?? trade1d.compositeScore} | Class=${trade1d.initialStrengthClass} | R1D=${trade1d.realizedDaily.dailyReturnPct}% | ` +
+        trade1d.sessionComponents
+          .map((c) => `${c.id}(w=${c.weightPct},q=${c.qualityFactor}):${c.score ?? 'NA'}`)
           .join(' | ')
-          .slice(0, 440);
+          .slice(0, 380);
       await lockPreLondonForecast(user.uid, {
         instrument,
         tradingDate: todayKey,
@@ -469,7 +484,9 @@ function TerminalWorkspace() {
           lockedAtIso: new Date().toISOString(),
         },
       });
-      setLockMessage(`Prediksi Pre-London ${instrument} (${todayKey}) terkunci permanen.`);
+      setLockMessage(
+        `Initial Assessment ${instrument} (${todayKey}) terkunci permanen (${trade1d.initialStrengthClass}).`
+      );
     } catch (err) {
       setLockMessage(err instanceof Error ? err.message : 'Gagal menyimpan snapshot.');
     } finally {

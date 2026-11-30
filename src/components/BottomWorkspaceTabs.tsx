@@ -92,10 +92,17 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
       runWalkForwardBacktest({
         instrument,
         dailyCandles: payload.dailyCandles,
+        intradayCandles: payload.h1Candles,
         spreadCostBps: bridgeConfig.spreadCostBps,
         slippageCostBps: bridgeConfig.slippageCostBps,
       }),
-    [instrument, payload.dailyCandles, bridgeConfig.spreadCostBps, bridgeConfig.slippageCostBps]
+    [
+      instrument,
+      payload.dailyCandles,
+      payload.h1Candles,
+      bridgeConfig.spreadCostBps,
+      bridgeConfig.slippageCostBps,
+    ]
   );
 
   const forwardStats = useMemo(() => {
@@ -314,20 +321,48 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* 8-Pillar Trade 1D Synthesis, Weights & Daily Revision Audit */}
+          {/* Hierarchical Session Components + 8-Pillar Audit Table */}
           <div className="bg-[#0B111C] border border-[#1B2538] rounded-md overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#162032]">
               <div>
                 <h3 className="text-xs font-semibold text-white">
-                  Sintesis 8 Pilar Trade 1D ({trade1d.weightModelLabel})
+                  Arsitektur Hierarkis Sesi & Rincian 8 Pilar ({trade1d.weightModelLabel})
                 </h3>
                 <p className="text-[11px] font-mono text-slate-400 mt-0.5">
                   {trade1d.formulaExplanation} · {trade1d.probabilityNote}
                 </p>
               </div>
               <span className="text-[11px] font-mono text-sky-400">
-                Initial: {trade1d.initialDirection} · Active: {trade1d.directionClassification} ({trade1d.lockType})
+                Initial: {trade1d.initialStrengthClass} · Active: {trade1d.directionStrengthClass} ({trade1d.lockType})
               </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 p-3 border-b border-[#162032] bg-[#080D16]">
+              {trade1d.sessionComponents.map((c) => (
+                <div key={c.id} className="border border-[#162032] rounded p-2.5 space-y-1 bg-[#0B111C]">
+                  <div className="flex items-center justify-between text-[11px] font-mono">
+                    <span className="text-sky-400 font-semibold">{c.weightPct}%</span>
+                    <span
+                      className={
+                        !c.available || c.score === null
+                          ? 'text-slate-500'
+                          : c.score >= 15
+                          ? 'text-emerald-400 font-bold'
+                          : c.score <= -15
+                          ? 'text-rose-400 font-bold'
+                          : 'text-amber-300 font-bold'
+                      }
+                    >
+                      {c.available && c.score !== null ? `${c.score >= 0 ? '+' : ''}${c.score}` : 'UNAV'}
+                    </span>
+                  </div>
+                  <div className="text-xs font-semibold text-white">{c.label}</div>
+                  <div className="text-[10px] font-mono text-slate-400">
+                    q={c.qualityFactor} · w_eff={c.effectiveWeight}
+                  </div>
+                  <div className="text-[10px] text-slate-400 leading-snug">{c.antiDoubleCountNote}</div>
+                </div>
+              ))}
             </div>
 
             <div className="overflow-x-auto">
@@ -335,13 +370,11 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
                 <thead>
                   <tr className="bg-[#080D16] text-slate-400 border-b border-[#162032] text-left">
                     <th className="py-2 px-3">Pilar</th>
-                    <th className="py-2 px-3">Sumber & Komponen</th>
-                    <th className="py-2 px-3 text-right">w_i</th>
+                    <th className="py-2 px-3">Sumber & Pemilik Sesi</th>
                     <th className="py-2 px-3 text-right">q_i</th>
                     <th className="py-2 px-3">Status</th>
                     <th className="py-2 px-3 text-right">s_i</th>
-                    <th className="py-2 px-3 text-right">Kontribusi</th>
-                    <th className="py-2 px-3">Ringkasan Bukti & Audit</th>
+                    <th className="py-2 px-3">Ringkasan Bukti & Anti-Double-Counting</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#141E30]">
@@ -350,9 +383,10 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
                       <td className="py-2 px-3 font-semibold text-sky-400">{p.id}</td>
                       <td className="py-2 px-3 font-sans text-slate-200">
                         <div>{p.name}</div>
-                        <div className="text-[10px] font-mono text-slate-500">{p.source}</div>
+                        <div className="text-[10px] font-mono text-sky-300/80">
+                          Owner: {p.sessionOwner} · {p.source}
+                        </div>
                       </td>
-                      <td className="py-2 px-3 text-right text-slate-300">{p.weightPct}%</td>
                       <td className="py-2 px-3 text-right text-slate-300">{p.qualityFactor.toFixed(2)}</td>
                       <td
                         className={`py-2 px-3 font-semibold ${
@@ -369,11 +403,6 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
                       </td>
                       <td className="py-2 px-3 text-right text-slate-200">
                         {p.available && p.score !== null ? `${p.score >= 0 ? '+' : ''}${p.score}` : '—'}
-                      </td>
-                      <td className="py-2 px-3 text-right text-slate-200">
-                        {p.available
-                          ? `${p.contribution >= 0 ? '+' : ''}${p.contribution.toFixed(1)}`
-                          : '0.0'}
                       </td>
                       <td className="py-2 px-3 font-sans text-[11px] text-slate-300">
                         <div>{p.summary}</div>
@@ -960,9 +989,70 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
               </span>
             </div>
 
+            {/* 3-Session Ablation Test: Asia-only vs Asia+London vs Asia+London+NY */}
+            <div className="bg-[#080D16] border border-[#162032] rounded p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-mono font-semibold text-sky-300">
+                  UJI ABLASI 3 SESI ({instrument}) · {backtest.sessionTargetNote}
+                </span>
+                <span className="text-[11px] font-mono text-slate-400">
+                  {backtest.ablationNote}
+                </span>
+              </div>
+              {backtest.ablationAvailable ? (
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs font-mono tabular-nums">
+                  <div className="bg-[#0B111C] border border-[#162032] rounded p-2">
+                    <div className="text-[10px] text-slate-400 font-sans">1. Asia-Only</div>
+                    <div className="text-sm font-bold text-slate-200 mt-0.5">
+                      {backtest.asiaOnlyWinRatePct}%
+                    </div>
+                  </div>
+                  <div className="bg-[#0B111C] border border-[#162032] rounded p-2">
+                    <div className="text-[10px] text-slate-400 font-sans">2. Asia + London</div>
+                    <div className="text-sm font-bold text-emerald-400 mt-0.5">
+                      {backtest.asiaLondonWinRatePct}%
+                    </div>
+                  </div>
+                  <div className="bg-[#0B111C] border border-[#162032] rounded p-2">
+                    <div className="text-[10px] text-slate-400 font-sans">3. Asia+Ldn+NY</div>
+                    <div className="text-sm font-bold text-sky-300 mt-0.5">
+                      {backtest.asiaLondonNyWinRatePct}%
+                    </div>
+                  </div>
+                  <div className="bg-[#0B111C] border border-[#162032] rounded p-2">
+                    <div className="text-[10px] text-slate-400 font-sans">Lift London vs Asia</div>
+                    <div
+                      className={`text-sm font-bold mt-0.5 ${
+                        (backtest.londonLiftVsAsiaPct ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {(backtest.londonLiftVsAsiaPct ?? 0) >= 0 ? '+' : ''}
+                      {backtest.londonLiftVsAsiaPct}%
+                    </div>
+                  </div>
+                  <div className="bg-[#0B111C] border border-[#162032] rounded p-2">
+                    <div className="text-[10px] text-slate-400 font-sans">False Breakout Asia</div>
+                    <div className="text-sm font-bold text-amber-300 mt-0.5">
+                      {backtest.falseBreakoutCount} ({backtest.falseBreakoutRatePct}%)
+                    </div>
+                  </div>
+                  <div className="bg-[#0B111C] border border-[#162032] rounded p-2">
+                    <div className="text-[10px] text-slate-400 font-sans">NY Reversal Rate</div>
+                    <div className="text-sm font-bold text-rose-300 mt-0.5">
+                      {backtest.nyReversalCount} ({backtest.nyReversalRatePct}%)
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-[11px] text-amber-300">
+                  Data intraday historis 3 sesi belum mencukupi; JINI tidak mengarang data intraday buatan.
+                </div>
+              )}
+            </div>
+
             <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs font-mono tabular-nums">
               <div className="bg-[#080D16] border border-[#162032] rounded p-2.5">
-                <div className="text-[10px] text-slate-400 font-sans">Akurasi JINI D1</div>
+                <div className="text-[10px] text-slate-400 font-sans">Akurasi JINI (Ldn→NY)</div>
                 <div className="text-base font-bold text-white mt-0.5">
                   {backtest.jiniWinRatePct}%
                 </div>
@@ -974,7 +1064,7 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
                 </div>
               </div>
               <div className="bg-[#080D16] border border-[#162032] rounded p-2.5">
-                <div className="text-[10px] text-slate-400 font-sans">Baseline Tren MA/H4</div>
+                <div className="text-[10px] text-slate-400 font-sans">Baseline Sesi Asia</div>
                 <div className="text-base font-bold text-slate-300 mt-0.5">
                   {backtest.baselineH4WinRatePct}%
                 </div>
@@ -1016,15 +1106,15 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
                 </div>
               </div>
               <div className="bg-[#080D16] border border-[#162032] rounded p-2">
-                <div className="text-[10px] text-slate-400 font-sans">False Reversals</div>
-                <div className="text-sm font-bold text-amber-300 mt-0.5">
-                  {backtest.falseReversalCount} ({backtest.falseReversalRatePct}%)
+                <div className="text-[10px] text-slate-400 font-sans">Avg Post-London Move</div>
+                <div className="text-sm font-bold text-sky-300 mt-0.5">
+                  {backtest.postLondonAvgMovePct !== null ? `${backtest.postLondonAvgMovePct}%` : '—'}
                 </div>
               </div>
               <div className="bg-[#080D16] border border-[#162032] rounded p-2">
-                <div className="text-[10px] text-slate-400 font-sans">Range Forecast Error</div>
-                <div className="text-sm font-bold text-slate-200 mt-0.5">
-                  {backtest.rangeForecastErrorPct}%
+                <div className="text-[10px] text-slate-400 font-sans">False Reversals</div>
+                <div className="text-sm font-bold text-amber-300 mt-0.5">
+                  {backtest.falseReversalCount} ({backtest.falseReversalRatePct}%)
                 </div>
               </div>
               <div className="bg-[#080D16] border border-[#162032] rounded p-2">

@@ -234,17 +234,111 @@ export type DailyCycleStage =
   | 'LONDON_NY_MONITOR'
   | 'EOD_EVALUATION';
 
+export type SessionId = 'ASIA_PACIFIC' | 'LONDON' | 'NEW_YORK';
+
+export type SessionComponentId =
+  | 'ASIA_PACIFIC'
+  | 'LONDON'
+  | 'HISTORICAL_EXTERNAL'
+  | 'CROSS_SESSION';
+
+export interface SessionScheduleConfig {
+  asiaContextTz: string; // e.g. 'Australia/Sydney' or 'Asia/Singapore'
+  asiaContextLabel: string;
+  londonTz: 'Europe/London';
+  londonOpenHourLocal: number; // 8
+  londonAssessmentDelayMinutes: number; // configurable 30-60 min (default 45)
+  londonCloseHourLocal: number; // 16
+  londonCloseMinuteLocal: number; // 30
+  nyTz: 'America/New_York';
+  nyOpenHourLocal: number; // 8
+  nyCloseHourLocal: number; // 17
+}
+
+export interface HistoricalTrendContext {
+  available: boolean;
+  d1Direction: 'BULLISH' | 'BEARISH' | 'SIDEWAYS' | 'UNAVAILABLE';
+  h4Direction: 'BULLISH' | 'BEARISH' | 'SIDEWAYS' | 'UNAVAILABLE';
+  d1Score: number;
+  h4Score: number;
+  summary: string;
+  note: string; // Strictly background context only
+}
+
+export interface RealizedDailyStats {
+  available: boolean;
+  tradingDate: string;
+  tradingDayBoundaryRule: string;
+  tradingDayBoundaryVerified: boolean;
+  previousDailyClose: number;
+  currentPrice: number;
+  absChange: number;
+  dailyReturnPct: number;
+  intradayHigh: number;
+  intradayLow: number;
+  rangePositionPct: number; // 0-100 within today's High-Low range
+  realizedDirection: 'UP' | 'DOWN' | 'NEUTRAL';
+}
+
+export interface SessionWindowStats {
+  sessionId: SessionId;
+  label: string;
+  timezone: string;
+  windowStartIso: string | null;
+  windowEndIso: string | null;
+  isActiveNow: boolean;
+  isCompleted: boolean;
+  hasOverlapWithNy: boolean;
+  barCount: number;
+  available: boolean;
+  openPrice: number | null;
+  highPrice: number | null;
+  lowPrice: number | null;
+  closePrice: number | null;
+  returnFromSessionOpenPct: number | null;
+  returnFromPrevClosePct: number | null;
+  executedFlowAvailable: boolean;
+  buyVolume: number;
+  sellVolume: number;
+  netDelta: number;
+  deltaRatioPct: number | null;
+  cvdTrend: 'RISING' | 'FALLING' | 'FLAT' | 'UNAVAILABLE';
+  breakoutState:
+    | 'NOT_APPLICABLE'
+    | 'INSIDE_ASIA_RANGE'
+    | 'BROKE_ASIA_HIGH_ACCEPTED'
+    | 'BROKE_ASIA_HIGH_REJECTED'
+    | 'BROKE_ASIA_LOW_ACCEPTED'
+    | 'BROKE_ASIA_LOW_REJECTED';
+  summary: string;
+}
+
+export interface SessionCompositeComponent {
+  id: SessionComponentId;
+  label: string;
+  weightPct: number; // Gold: 20/40/15/25, BTC: 25/35/15/25
+  qualityFactor: number; // q_i in [0, 1]
+  effectiveWeight: number; // w_i * q_i
+  score: number | null; // s_i in [-100, +100]
+  contribution: number; // normalized contribution to S_Daily
+  status: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'UNAVAILABLE';
+  available: boolean;
+  summary: string;
+  antiDoubleCountNote: string;
+}
+
 export interface Trade1DPillarRow {
   id: 'P1' | 'P2' | 'P3' | 'P4' | 'P5' | 'P6' | 'P7' | 'P8';
   name: string;
-  weightPct: number; // w_i (instrument-specific: XAUUSD vs BTCUSDT, sum = 100)
+  sessionOwner: SessionComponentId;
+  weightPct: number; // Informational transparency allocation inside session hierarchy
   qualityFactor: number; // q_i in [0, 1]
   weightRationale: string;
   available: boolean;
   score: number | null; // s_i in [-100, +100], null when UNAVAILABLE
-  weightedNumerator: number; // w_i * q_i * s_i (0 when unavailable)
-  effectiveWeight: number; // w_i * q_i (0 when unavailable)
-  contribution: number; // normalized contribution to S_D1 in [-100, +100]
+  weightedNumerator: number;
+  effectiveWeight: number;
+  contribution: number;
   status: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'UNAVAILABLE';
   source: string;
   timestampIso: string;
@@ -271,16 +365,11 @@ export interface DailyDirectionSessionState {
   tradingDate: string;
   sessionBoundary: 'COMEX_NY' | 'UTC_00';
   initialDirection: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'INSUFFICIENT_DATA';
-  initialClassification:
-    | 'BULLISH'
-    | 'BULLISH_BIAS'
-    | 'NEUTRAL'
-    | 'BEARISH_BIAS'
-    | 'BEARISH'
-    | 'INSUFFICIENT_DATA';
-  initialCompositeScore: number; // S_D1 at lock (-100 to +100)
+  initialStrengthClass: Trade1DDirectionClassification;
+  initialClassification: Trade1DDirectionClassification;
+  initialCompositeScore: number; // S_Daily at London assessment (-100 to +100)
   initialConclusion: string;
-  initialStrength: number; // ABS(S_D1) at lock (0 to 100)
+  initialStrength: number; // ABS(S_Daily) at assessment (0 to 100)
   initialDataCoveragePct: number;
   initialAnchorPrice: number;
   initialInvalidationLevel: number | null;
@@ -288,15 +377,10 @@ export interface DailyDirectionSessionState {
   initialRangeHigh: number | null;
   initialEvidence: string[];
   initialTimestampIso: string;
-  lockType: 'PRE_LONDON' | 'SESSION_LOCK';
+  lockType: 'LONDON_ASSESSMENT' | 'PRE_LONDON' | 'SESSION_LOCK';
   activeDirection: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'INSUFFICIENT_DATA';
-  activeClassification:
-    | 'BULLISH'
-    | 'BULLISH_BIAS'
-    | 'NEUTRAL'
-    | 'BEARISH_BIAS'
-    | 'BEARISH'
-    | 'INSUFFICIENT_DATA';
+  activeStrengthClass: Trade1DDirectionClassification;
+  activeClassification: Trade1DDirectionClassification;
   activeInvalidationLevel: number | null;
   activeRangeLow: number | null;
   activeRangeHigh: number | null;
@@ -333,24 +417,39 @@ export type DataCoverageStatus =
 export interface Trade1DSignalResult {
   instrument: Instrument;
   weightModelLabel: string;
+  // Firestore-compatible enum ONLY ('BULLISH' | 'BEARISH' | 'NEUTRAL' | 'INSUFFICIENT_DATA')
   direction: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'INSUFFICIENT_DATA';
+  // Detailed classification ('BULLISH_BIAS' / 'BEARISH_BIAS' separated from Firestore enum)
+  directionStrengthClass: Trade1DDirectionClassification;
   directionClassification: Trade1DDirectionClassification;
   initialDirection: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'INSUFFICIENT_DATA';
+  initialStrengthClass: Trade1DDirectionClassification;
   initialClassification: Trade1DDirectionClassification;
   initialCompositeScore: number | null;
+  londonAssessmentReady: boolean;
+  londonAssessmentReason: string;
+  londonAssessmentDelayMinutes: number;
   isRevised: boolean;
-  lockType: 'PRE_LONDON' | 'SESSION_LOCK' | 'UNLOCKED';
+  lockType: 'LONDON_ASSESSMENT' | 'PRE_LONDON' | 'SESSION_LOCK' | 'UNLOCKED';
   lockedAtIso: string | null;
   headline: string;
   horizon: string;
   sessionBoundary: 'COMEX_NY' | 'UTC_00';
   cycleStage: DailyCycleStage;
+  historicalTrend: HistoricalTrendContext;
+  realizedDaily: RealizedDailyStats;
+  sessions: {
+    asiaPacific: SessionWindowStats;
+    london: SessionWindowStats;
+    newYork: SessionWindowStats;
+  };
+  sessionComponents: SessionCompositeComponent[];
   rangeLow: number | null;
   rangeHigh: number | null;
   invalidationLevel: number | null;
   invalidationCondition: string;
-  compositeScore: number; // S_D1 in [-100, +100]
-  directionStrength: number; // ABS(S_D1) in [0, 100] (NOT profit probability)
+  compositeScore: number; // S_Daily in [-100, +100]
+  directionStrength: number; // ABS(S_Daily) in [0, 100] (NOT profit probability)
   dataCoveragePct: number; // SUM(w_i * q_i) / 100 * 100%
   dataCoverageStatus: DataCoverageStatus;
   conflictRatio: number; // 0..1
@@ -360,7 +459,7 @@ export interface Trade1DSignalResult {
   probabilitySampleCount: number;
   probabilityRequiredSamples: number;
   probabilityNote: string;
-  uncalibratedScore: number; // S_D1 alias for backwards compatibility
+  uncalibratedScore: number;
   aiFinalConclusion: string;
   dominantEvidence: string[];
   contradictingEvidence: string[];
@@ -515,10 +614,17 @@ export interface BacktestTradeRow {
   actualHigh: number;
   actualLow: number;
   jiniDirection: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  asiaOnlyDirection?: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  asiaLondonDirection?: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
   jiniProb: number;
   jiniCorrect: boolean;
+  asiaOnlyCorrect?: boolean;
+  asiaLondonCorrect?: boolean;
   baselineD1Correct: boolean;
   baselineH4Correct: boolean;
+  falseBreakout?: boolean;
+  nyReversed?: boolean;
+  postLondonMovePct?: number;
   grossReturnPct: number;
   netReturnPct: number;
 }
@@ -527,6 +633,19 @@ export interface BacktestSummary {
   instrument: Instrument;
   totalDays: number;
   walkForwardSplitNote: string;
+  ablationAvailable: boolean;
+  ablationNote: string;
+  sessionTargetNote: string;
+  asiaOnlyWinRatePct: number | null;
+  asiaLondonWinRatePct: number | null;
+  asiaLondonNyWinRatePct: number | null;
+  londonLiftVsAsiaPct: number | null;
+  londonAssessmentWinRatePct: number | null;
+  postLondonAvgMovePct: number | null;
+  falseBreakoutCount: number;
+  falseBreakoutRatePct: number | null;
+  nyReversalCount: number;
+  nyReversalRatePct: number | null;
   jiniWinRatePct: number;
   baselineD1WinRatePct: number;
   baselineH4WinRatePct: number;
