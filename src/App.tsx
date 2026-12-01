@@ -310,26 +310,6 @@ function TerminalWorkspace() {
     return 'LIVE';
   }, [fetchError, sseConnected, payload, lastTickAtMs, nowClockMs]);
 
-  // 1. Independent SMC v2 Engine (untouched by Trade 1D)
-  const smc = useMemo(() => {
-    if (!payload) return null;
-    return computeSmcSignal({
-      instrument: payload.instrument,
-      timeframe: payload.timeframe,
-      candles: payload.candles,
-      dailyCandles: payload.dailyCandles,
-      h4Candles: payload.h4Candles,
-      h1Candles: payload.h1Candles,
-      m15Candles: payload.m15Candles,
-      m5Candles: payload.m5Candles,
-      liveBid: payload.bidPrice,
-      liveAsk: payload.askPrice,
-      spread: payload.spread,
-      sourceLabel: payload.sourceLabel,
-      feedHealth,
-    });
-  }, [payload, feedHealth]);
-
   const todayKey = useMemo(() => {
     if (!payload) return new Date().toISOString().slice(0, 10);
     return getInstrumentTradingDayContext(
@@ -385,7 +365,7 @@ function TerminalWorkspace() {
     };
   }, [forecasts]);
 
-  // 2. Independent JINI Trade 1D Engine (Dual-Instrument 8-Pillar Synthesis + Strict Session Lock)
+  // 1. Independent JINI Trade 1D Engine (Dual-Instrument Session Synthesis + Strict Session Lock)
   const trade1dReconciled = useMemo(() => {
     if (!payload) return null;
     const sessionState =
@@ -409,6 +389,36 @@ function TerminalWorkspace() {
   ]);
 
   const trade1d = trade1dReconciled?.result ?? null;
+
+  // 2. Session-Based SMC Intelligence Engine (decoupled from Trade 1D; uses dailyDirection only for WITH-TREND/COUNTERTREND label)
+  const smc = useMemo(() => {
+    if (!payload) return null;
+    return computeSmcSignal({
+      instrument: payload.instrument,
+      timeframe: payload.timeframe,
+      candles: payload.candles,
+      dailyCandles: payload.dailyCandles,
+      h4Candles: payload.h4Candles,
+      h1Candles: payload.h1Candles,
+      m15Candles: payload.m15Candles,
+      m5Candles: payload.m5Candles,
+      liveBid: payload.bidPrice,
+      liveAsk: payload.askPrice,
+      spread: payload.spread,
+      sourceLabel: payload.sourceLabel,
+      feedHealth,
+      mtfDeltaBuckets: payload.mtfDeltaBuckets,
+      orderBook: payload.orderBook,
+      largeTrades: payload.largeTrades,
+      openInterest: payload.openInterest,
+      fundingRate: payload.fundingRate,
+      externalFactors: payload.externalFactors,
+      dailyDirection: trade1d?.direction ?? null,
+      nowMs: nowClockMs,
+      marketStatus: payload.marketStatus,
+      lastMarketTimeIso: payload.lastMarketTimeIso,
+    });
+  }, [payload, feedHealth, trade1d?.direction, nowClockMs]);
 
   useEffect(() => {
     if (!trade1dReconciled?.nextSessionState) return;

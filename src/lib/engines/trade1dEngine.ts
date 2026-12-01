@@ -9,10 +9,14 @@ import type {
   DailyForecastRecord,
   DataCoverageStatus,
   EvidenceFactorRow,
+  ExternalFactorItem,
   HistoricalFlowContext,
   HistoricalTrendContext,
   Instrument,
+  LargeTradeActivity,
   MarketPayload,
+  MtfDeltaBucket,
+  OrderBookSnapshot,
   RealizedDailyStats,
   SessionCompositeComponent,
   SessionId,
@@ -100,22 +104,90 @@ export function getSessionWeightSpecs(instrument: Instrument): SessionWeightSpec
   return instrument === 'XAUUSD' ? XAUUSD_SESSION_WEIGHTS : BTCUSDT_SESSION_WEIGHTS;
 }
 
-export function getDefaultSessionSchedule(instrument: Instrument): SessionScheduleConfig {
-  return {
-    asiaContextTz: instrument === 'XAUUSD' ? 'Australia/Sydney' : 'Asia/Singapore',
-    asiaContextLabel:
-      instrument === 'XAUUSD'
-        ? 'Asia-Pacific (Rollover → Pre-London)'
-        : 'Asia-Pacific (00:00 UTC → Pre-London)',
-    londonTz: 'Europe/London',
-    londonOpenHourLocal: 8,
-    londonAssessmentDelayMinutes: 45, // configurable 30–60 min
-    londonCloseHourLocal: 16,
-    londonCloseMinuteLocal: 30,
-    nyTz: 'America/New_York',
-    nyOpenHourLocal: 8,
-    nyCloseHourLocal: 17,
-  };
+export type InstrumentBoundaryMode = 'UTC_00' | 'XM_MT5_BROKER_ROLLOVER' | 'COMEX_NY';
+
+export interface ConfigurableSessionSchedule extends SessionScheduleConfig {
+  boundaryMode?: InstrumentBoundaryMode;
+  boundaryTz?: string;
+  rolloverHourLocal?: number;
+  rolloverMinuteLocal?: number;
+  londonOpenMinuteLocal?: number;
+  nyOpenMinuteLocal?: number;
+  nyCloseMinuteLocal?: number;
+  minLondonBars?: number;
+  enableWeekendRollover?: boolean;
+}
+
+export function getDefaultSessionSchedule(
+  instrument: Instrument,
+  overrides?: Partial<ConfigurableSessionSchedule>
+): ConfigurableSessionSchedule {
+  const base: ConfigurableSessionSchedule =
+    instrument === 'BTCUSDT'
+      ? {
+          boundaryMode: 'UTC_00',
+          boundaryTz: 'UTC',
+          rolloverHourLocal: 0,
+          rolloverMinuteLocal: 0,
+          enableWeekendRollover: false,
+          asiaContextTz: 'Asia/Singapore',
+          asiaContextLabel: 'Asia-Pacific (00:00 UTC → Pre-London)',
+          londonTz: 'Europe/London',
+          londonOpenHourLocal: 8,
+          londonOpenMinuteLocal: 0,
+          londonAssessmentDelayMinutes: 45, // configurable >=15 (default 45m; never locks at 08:00 Open)
+          londonCloseHourLocal: 16,
+          londonCloseMinuteLocal: 30,
+          nyTz: 'America/New_York',
+          nyOpenHourLocal: 8,
+          nyOpenMinuteLocal: 0,
+          nyCloseHourLocal: 17,
+          nyCloseMinuteLocal: 0,
+          minLondonBars: 2,
+        }
+      : {
+          boundaryMode: 'XM_MT5_BROKER_ROLLOVER',
+          boundaryTz: 'Europe/Athens', // XM MT5 server midnight 00:00 EET/EEST (DST-aware)
+          rolloverHourLocal: 0,
+          rolloverMinuteLocal: 0,
+          enableWeekendRollover: true,
+          asiaContextTz: 'Australia/Sydney',
+          asiaContextLabel: 'Asia-Pacific (XM Rollover → Pre-London)',
+          londonTz: 'Europe/London',
+          londonOpenHourLocal: 8,
+          londonOpenMinuteLocal: 0,
+          londonAssessmentDelayMinutes: 45,
+          londonCloseHourLocal: 16,
+          londonCloseMinuteLocal: 30,
+          nyTz: 'America/New_York',
+          nyOpenHourLocal: 8,
+          nyOpenMinuteLocal: 0,
+          nyCloseHourLocal: 17,
+          nyCloseMinuteLocal: 0,
+          minLondonBars: 2,
+        };
+
+  if (!overrides) return base;
+  const merged: ConfigurableSessionSchedule = { ...base, ...overrides };
+  // Enforce minimum London assessment delay >= 15 minutes so direction never locks at exact 08:00 Open
+  merged.londonAssessmentDelayMinutes = Math.max(15, merged.londonAssessmentDelayMinutes);
+  merged.minLondonBars = Math.max(1, merged.minLondonBars ?? 2);
+  return merged;
+}
+
+export function createSessionScheduleConfig(
+  instrument: Instrument,
+  overrides?: Partial<ConfigurableSessionSchedule>
+): ConfigurableSessionSchedule {
+  return getDefaultSessionSchedule(instrument, overrides);
+}
+
+function resolveScheduleConfig(
+  instrument: Instrument,
+  scheduleConfig?: SessionScheduleConfig | ConfigurableSessionSchedule
+): ConfigurableSessionSchedule {
+  if (!scheduleConfig) return getDefaultSessionSchedule(instrument);
+  return getDefaultSessionSchedule(instrument, scheduleConfig as Partial<ConfigurableSessionSchedule>);
 }
 
 // =========================================================================
@@ -238,12 +310,15 @@ function getPreviousTradingDayYmd(year: number, month: number, day: number): {
 }
 
 // =========================================================================
-// Instrument-Specific Trading Day Context (BTC UTC_00 vs XAUUSD Verified)
+// Instrument-Specific Configurable Trading Day Context
+// (BTC: UTC 00:00 vs XAUUSD: XM MT5 Broker Rollover / Configurable TZ)
 // =========================================================================
 export interface InstrumentTradingDayContext {
   instrument: Instrument;
   tradingDate: string;
   sessionBoundary: 'COMEX_NY' | 'UTC_00';
+  boundaryMode: InstrumentBoundaryMode;
+  boundaryTimezone: string;
   tradingDayBoundaryRule: string;
   tradingDayBoundaryVerified: boolean;
   dayStartSec: number;
@@ -260,7 +335,7 @@ export interface InstrumentTradingDayContext {
 function findTradingDateForUnixSec(
   instrument: Instrument,
   unixSec: number,
-  schedule: SessionScheduleConfig
+  rawSchedule: SessionScheduleConfig | ConfigurableSessionSchedule
 ): {
   tradingDate: string;
   year: number;
@@ -274,123 +349,124 @@ function findTradingDateForUnixSec(
   nyOpenSec: number;
   nyCloseSec: number;
 } {
-  if (instrument === 'BTCUSDT') {
-    const d = new Date(unixSec * 1000);
-    const year = d.getUTCFullYear();
-    const month = d.getUTCMonth() + 1;
-    const day = d.getUTCDate();
-    const tradingDate = `${String(year).padStart(4, '0')}-${String(month).padStart(
-      2,
-      '0'
-    )}-${String(day).padStart(2, '0')}`;
-    const dayStartSec = Math.floor(Date.UTC(year, month - 1, day, 0, 0, 0) / 1000);
-    const dayEndSec = dayStartSec + 86400;
-    const londonOpenSec = zonedDateTimeToUnixSec(
-      year,
-      month,
-      day,
-      schedule.londonOpenHourLocal,
-      0,
-      schedule.londonTz
-    );
-    const londonAssessSec = londonOpenSec + schedule.londonAssessmentDelayMinutes * 60;
-    const londonCloseSec = zonedDateTimeToUnixSec(
-      year,
-      month,
-      day,
-      schedule.londonCloseHourLocal,
-      schedule.londonCloseMinuteLocal,
-      schedule.londonTz
-    );
-    const nyOpenSec = zonedDateTimeToUnixSec(
-      year,
-      month,
-      day,
-      schedule.nyOpenHourLocal,
-      0,
-      schedule.nyTz
-    );
-    const nyCloseSec = zonedDateTimeToUnixSec(
-      year,
-      month,
-      day,
-      schedule.nyCloseHourLocal,
-      0,
-      schedule.nyTz
-    );
-    return {
-      tradingDate,
-      year,
-      month,
-      day,
-      dayStartSec,
-      dayEndSec,
-      londonOpenSec,
-      londonAssessSec,
-      londonCloseSec,
-      nyOpenSec,
-      nyCloseSec,
-    };
-  }
+  const schedule = resolveScheduleConfig(instrument, rawSchedule);
+  const boundaryTz = schedule.boundaryTz ?? (instrument === 'BTCUSDT' ? 'UTC' : 'Europe/Athens');
+  const rolloverHour = schedule.rolloverHourLocal ?? 0;
+  const rolloverMinute = schedule.rolloverMinuteLocal ?? 0;
+  const rolloverMinutesTotal = rolloverHour * 60 + rolloverMinute;
+  const enableWeekendRollover =
+    schedule.enableWeekendRollover ?? (instrument === 'XAUUSD');
 
-  // XAUUSD: 17:00 America/New_York candidate rollover with weekend rollover handling
-  const nyNow = getZonedParts(unixSec * 1000, schedule.nyTz);
-  let td = {
-    year: nyNow.year,
-    month: nyNow.month,
-    day: nyNow.day,
-    dateStr: nyNow.dateStr,
-    weekday: nyNow.weekday,
+  const localNow = getZonedParts(unixSec * 1000, boundaryTz);
+  const currentMinutesTotal = localNow.hour * 60 + localNow.minute;
+
+  let td: {
+    year: number;
+    month: number;
+    day: number;
+    dateStr: string;
+    weekday: number;
+  } = {
+    year: localNow.year,
+    month: localNow.month,
+    day: localNow.day,
+    dateStr: localNow.dateStr,
+    weekday: localNow.weekday,
   };
-  if (nyNow.weekday === 6) {
-    // Saturday: belongs to Friday's session
-    td = addDaysToYmd(nyNow.year, nyNow.month, nyNow.day, -1);
-  } else if (nyNow.weekday === 0) {
-    // Sunday >= 17:00 NY starts Monday session; before 17:00 NY holds Friday session
-    td =
-      nyNow.hour >= schedule.nyCloseHourLocal
-        ? addDaysToYmd(nyNow.year, nyNow.month, nyNow.day, 1)
-        : addDaysToYmd(nyNow.year, nyNow.month, nyNow.day, -2);
-  } else if (nyNow.weekday === 5 && nyNow.hour >= schedule.nyCloseHourLocal) {
-    // Friday >= 17:00 NY: session closed, remains Friday trading date until Sunday 17:00 NY
-    td = {
-      year: nyNow.year,
-      month: nyNow.month,
-      day: nyNow.day,
-      dateStr: nyNow.dateStr,
-      weekday: nyNow.weekday,
-    };
-  } else if (nyNow.hour >= schedule.nyCloseHourLocal) {
-    // Mon-Thu >= 17:00 NY rolls over to next weekday's trading day
-    td = addDaysToYmd(nyNow.year, nyNow.month, nyNow.day, 1);
+
+  let dayStartSec: number;
+  let dayEndSec: number;
+
+  if (!enableWeekendRollover) {
+    // 24/7 market (e.g. BTCUSDT UTC 00:00 or custom timezone/hour rollover)
+    if (rolloverMinutesTotal === 0) {
+      dayStartSec = zonedDateTimeToUnixSec(td.year, td.month, td.day, 0, 0, boundaryTz);
+      const nextCal = addDaysToYmd(td.year, td.month, td.day, 1);
+      dayEndSec = zonedDateTimeToUnixSec(nextCal.year, nextCal.month, nextCal.day, 0, 0, boundaryTz);
+    } else {
+      if (currentMinutesTotal >= rolloverMinutesTotal) {
+        td = addDaysToYmd(localNow.year, localNow.month, localNow.day, 1);
+      }
+      const prevCal = addDaysToYmd(td.year, td.month, td.day, -1);
+      dayStartSec = zonedDateTimeToUnixSec(
+        prevCal.year,
+        prevCal.month,
+        prevCal.day,
+        rolloverHour,
+        rolloverMinute,
+        boundaryTz
+      );
+      dayEndSec = zonedDateTimeToUnixSec(
+        td.year,
+        td.month,
+        td.day,
+        rolloverHour,
+        rolloverMinute,
+        boundaryTz
+      );
+    }
+  } else if (rolloverMinutesTotal === 0) {
+    // Midnight broker server rollover (e.g., XM MT5 00:00 Europe/Athens EET/EEST):
+    // Sunday 17:00 NY = Monday 00:00 EET/EEST, so Mon..Fri midnight-to-midnight in boundaryTz
+    // defines each trading day cleanly; Sat & Sun prior to Mon 00:00 EET map to Friday's session.
+    if (localNow.weekday === 6) {
+      td = addDaysToYmd(localNow.year, localNow.month, localNow.day, -1);
+    } else if (localNow.weekday === 0) {
+      td = addDaysToYmd(localNow.year, localNow.month, localNow.day, -2);
+    }
+    dayStartSec = zonedDateTimeToUnixSec(td.year, td.month, td.day, 0, 0, boundaryTz);
+    const nextCal = addDaysToYmd(td.year, td.month, td.day, 1);
+    dayEndSec = zonedDateTimeToUnixSec(nextCal.year, nextCal.month, nextCal.day, 0, 0, boundaryTz);
+  } else {
+    // Intraday rollover hour (e.g., 17:00 America/New_York COMEX rollover)
+    if (localNow.weekday === 6) {
+      td = addDaysToYmd(localNow.year, localNow.month, localNow.day, -1);
+    } else if (localNow.weekday === 0) {
+      td =
+        currentMinutesTotal >= rolloverMinutesTotal
+          ? addDaysToYmd(localNow.year, localNow.month, localNow.day, 1)
+          : addDaysToYmd(localNow.year, localNow.month, localNow.day, -2);
+    } else if (localNow.weekday === 5 && currentMinutesTotal >= rolloverMinutesTotal) {
+      td = {
+        year: localNow.year,
+        month: localNow.month,
+        day: localNow.day,
+        dateStr: localNow.dateStr,
+        weekday: localNow.weekday,
+      };
+    } else if (currentMinutesTotal >= rolloverMinutesTotal) {
+      td = addDaysToYmd(localNow.year, localNow.month, localNow.day, 1);
+    }
+    const prevTd = getPreviousTradingDayYmd(td.year, td.month, td.day);
+    dayStartSec = zonedDateTimeToUnixSec(
+      prevTd.year,
+      prevTd.month,
+      prevTd.day,
+      rolloverHour,
+      rolloverMinute,
+      boundaryTz
+    );
+    dayEndSec = zonedDateTimeToUnixSec(
+      td.year,
+      td.month,
+      td.day,
+      rolloverHour,
+      rolloverMinute,
+      boundaryTz
+    );
   }
 
-  const prevTd = getPreviousTradingDayYmd(td.year, td.month, td.day);
-  const dayStartSec = zonedDateTimeToUnixSec(
-    prevTd.year,
-    prevTd.month,
-    prevTd.day,
-    schedule.nyCloseHourLocal,
-    0,
-    schedule.nyTz
-  );
-  const dayEndSec = zonedDateTimeToUnixSec(
-    td.year,
-    td.month,
-    td.day,
-    schedule.nyCloseHourLocal,
-    0,
-    schedule.nyTz
-  );
+  const londonOpenMin = schedule.londonOpenMinuteLocal ?? 0;
+  const assessDelayMin = Math.max(15, schedule.londonAssessmentDelayMinutes);
   const londonOpenSec = zonedDateTimeToUnixSec(
     td.year,
     td.month,
     td.day,
     schedule.londonOpenHourLocal,
-    0,
+    londonOpenMin,
     schedule.londonTz
   );
-  const londonAssessSec = londonOpenSec + schedule.londonAssessmentDelayMinutes * 60;
+  const londonAssessSec = londonOpenSec + assessDelayMin * 60;
   const londonCloseSec = zonedDateTimeToUnixSec(
     td.year,
     td.month,
@@ -404,10 +480,22 @@ function findTradingDateForUnixSec(
     td.month,
     td.day,
     schedule.nyOpenHourLocal,
-    0,
+    schedule.nyOpenMinuteLocal ?? 0,
     schedule.nyTz
   );
-  const nyCloseSec = dayEndSec;
+  const rawNyCloseSec = zonedDateTimeToUnixSec(
+    td.year,
+    td.month,
+    td.day,
+    schedule.nyCloseHourLocal,
+    schedule.nyCloseMinuteLocal ?? 0,
+    schedule.nyTz
+  );
+  // Keep NY close aligned with rollover dayEndSec when XAUUSD rollover matches EOD
+  const nyCloseSec =
+    instrument === 'XAUUSD' && schedule.boundaryMode === 'XM_MT5_BROKER_ROLLOVER'
+      ? dayEndSec
+      : rawNyCloseSec;
 
   return {
     tradingDate: td.dateStr,
@@ -433,10 +521,16 @@ export function getInstrumentTradingDayContext(
     marketStatus?: 'OPEN' | 'CLOSED';
     lastMarketTimeIso?: string;
     sourceLabel?: string;
-    scheduleConfig?: SessionScheduleConfig;
+    scheduleConfig?: SessionScheduleConfig | ConfigurableSessionSchedule;
   }
 ): InstrumentTradingDayContext {
-  const schedule = options?.scheduleConfig ?? getDefaultSessionSchedule(instrument);
+  const schedule = resolveScheduleConfig(instrument, options?.scheduleConfig);
+  const boundaryTz = schedule.boundaryTz ?? (instrument === 'BTCUSDT' ? 'UTC' : 'Europe/Athens');
+  const boundaryMode: InstrumentBoundaryMode =
+    schedule.boundaryMode ?? (instrument === 'BTCUSDT' ? 'UTC_00' : 'XM_MT5_BROKER_ROLLOVER');
+  const rolloverHour = String(schedule.rolloverHourLocal ?? 0).padStart(2, '0');
+  const rolloverMin = String(schedule.rolloverMinuteLocal ?? 0).padStart(2, '0');
+
   const nowSec = Math.floor(nowMs / 1000);
   const lastMktSec = options?.lastMarketTimeIso
     ? Math.floor(Date.parse(options.lastMarketTimeIso) / 1000)
@@ -457,9 +551,8 @@ export function getInstrumentTradingDayContext(
 
   const sessionBounds = findTradingDateForUnixSec(instrument, referenceSec, schedule);
 
-  // Verify Gold trading-day alignment against server timestamps (XM MT5 / COMEX)
   let verified = instrument === 'BTCUSDT';
-  let rule = 'UTC 00:00 (24/7 Crypto)';
+  let rule = `${boundaryTz} ${rolloverHour}:${rolloverMin} (24/7 Crypto)`;
 
   if (instrument === 'XAUUSD') {
     const hasRecentBarsInSession = intradayCandles.some(
@@ -468,25 +561,26 @@ export function getInstrumentTradingDayContext(
     const hasMt5Server =
       options?.sourceLabel === 'MT5_BRIDGE_LIVE' || options?.sourceLabel === 'MT5_BROKER';
     verified = hasRecentBarsInSession || dailyCandles.length >= 2;
+    const modePrefix =
+      boundaryMode === 'XM_MT5_BROKER_ROLLOVER'
+        ? `XM MT5 Broker Rollover ${rolloverHour}:${rolloverMin} ${boundaryTz}`
+        : `Rollover ${rolloverHour}:${rolloverMin} ${boundaryTz}`;
     if (options?.marketStatus === 'CLOSED') {
-      rule = `17:00 America/New_York (DST-aware · Pasar Tutup, mengacu sesi terakhir ${sessionBounds.tradingDate})`;
+      rule = `${modePrefix} (DST-aware · Pasar Tutup, mengacu sesi terakhir ${sessionBounds.tradingDate})`;
     } else if (hasMt5Server) {
-      rule = `17:00 America/New_York (DST-aware · terverifikasi timestamp server MT5/XM)`;
+      rule = `${modePrefix} (DST-aware · terverifikasi server MT5/XM)`;
     } else {
-      rule = `17:00 America/New_York (DST-aware · kandidat rollover COMEX/broker)`;
+      rule = `${modePrefix} (DST-aware · jadwal broker)`;
     }
   }
 
-  // Locate previousDailyClose strictly prior to current tradingDate
+  // Locate previousDailyClose strictly prior to current tradingDate using the configured boundary
   let previousDailyClose = 0;
   let previousDailyDate: string | null = null;
 
   if (dailyCandles.length >= 1) {
     const datedD1 = dailyCandles.map((c) => {
-      const ymd =
-        instrument === 'BTCUSDT'
-          ? new Date(c.time * 1000).toISOString().slice(0, 10)
-          : getZonedParts(c.time * 1000, schedule.nyTz).dateStr;
+      const ymd = findTradingDateForUnixSec(instrument, c.time, schedule).tradingDate;
       return { c, ymd };
     });
 
@@ -498,7 +592,7 @@ export function getInstrumentTradingDayContext(
     } else if (dailyCandles.length >= 2) {
       const fallback = dailyCandles[dailyCandles.length - 2];
       previousDailyClose = fallback.close;
-      previousDailyDate = new Date(fallback.time * 1000).toISOString().slice(0, 10);
+      previousDailyDate = findTradingDateForUnixSec(instrument, fallback.time, schedule).tradingDate;
     }
   }
 
@@ -514,6 +608,8 @@ export function getInstrumentTradingDayContext(
     instrument,
     tradingDate: sessionBounds.tradingDate,
     sessionBoundary: instrument === 'XAUUSD' ? 'COMEX_NY' : 'UTC_00',
+    boundaryMode,
+    boundaryTimezone: boundaryTz,
     tradingDayBoundaryRule: rule,
     tradingDayBoundaryVerified: verified,
     dayStartSec: sessionBounds.dayStartSec,
@@ -1301,16 +1397,260 @@ function summarizeSessionBars(params: {
 }
 
 // =========================================================================
-// Local Session Lock Persistence
+// Immutable Snapshot Logic & Write-Once Historical State Preservation
+// =========================================================================
+export interface ImmutableDailySnapshot {
+  readonly snapshotVersion: 1;
+  readonly instrument: Instrument;
+  readonly tradingDate: string;
+  readonly sessionBoundary: 'COMEX_NY' | 'UTC_00';
+  readonly boundaryMode: InstrumentBoundaryMode;
+  readonly boundaryTimezone: string;
+  readonly tradingDayBoundaryRule: string;
+  readonly lockedAtIso: string;
+  readonly lockType: 'LONDON_ASSESSMENT';
+  readonly direction: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  readonly strengthClass: Trade1DDirectionClassification;
+  readonly compositeScore: number;
+  readonly directionStrength: number;
+  readonly dataCoveragePct: number;
+  readonly anchorPrice: number;
+  readonly invalidationLevel: number | null;
+  readonly rangeLow: number | null;
+  readonly rangeHigh: number | null;
+  readonly londonAssessmentDelayMinutes: number;
+  readonly londonBarCountAtLock: number;
+  readonly londonBreakoutState: SessionWindowStats['breakoutState'];
+  readonly sessionScores: Readonly<{
+    asiaPacific: number | null;
+    london: number | null;
+    historicalExternal: number | null;
+    crossSession: number | null;
+  }>;
+  readonly dominantEvidence: readonly string[];
+  readonly conclusion: string;
+  readonly integrityChecksum: string;
+  readonly isImmutable: true;
+}
+
+export function deepFreeze<T>(value: T): Readonly<T> {
+  if (value === null || typeof value !== 'object') return value;
+  if (Object.isFrozen(value)) return value as Readonly<T>;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      deepFreeze(item);
+    }
+  } else {
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
+    }
+  }
+  return Object.freeze(value);
+}
+
+function computeSnapshotChecksum(
+  snap: Omit<ImmutableDailySnapshot, 'integrityChecksum'>
+): string {
+  const canonical = JSON.stringify({
+    v: snap.snapshotVersion,
+    i: snap.instrument,
+    d: snap.tradingDate,
+    sb: snap.sessionBoundary,
+    bm: snap.boundaryMode,
+    btz: snap.boundaryTimezone,
+    at: snap.lockedAtIso,
+    dir: snap.direction,
+    sc: snap.strengthClass,
+    s: snap.compositeScore,
+    cov: snap.dataCoveragePct,
+    anc: snap.anchorPrice,
+    inv: snap.invalidationLevel,
+    rl: snap.rangeLow,
+    rh: snap.rangeHigh,
+    lbc: snap.londonBarCountAtLock,
+    ss: snap.sessionScores,
+  });
+  let hash = 2166136261;
+  for (let i = 0; i < canonical.length; i++) {
+    hash ^= canonical.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `snap_${(hash >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export function verifyImmutableSnapshotIntegrity(
+  snap: ImmutableDailySnapshot | null | undefined
+): boolean {
+  if (!snap || snap.snapshotVersion !== 1 || snap.isImmutable !== true) return false;
+  if (snap.direction !== 'BULLISH' && snap.direction !== 'BEARISH' && snap.direction !== 'NEUTRAL') {
+    return false;
+  }
+  const { integrityChecksum, ...rest } = snap;
+  return computeSnapshotChecksum(rest) === integrityChecksum;
+}
+
+export function createImmutableDailySnapshot(
+  params: Omit<ImmutableDailySnapshot, 'snapshotVersion' | 'lockType' | 'integrityChecksum' | 'isImmutable'>
+): Readonly<ImmutableDailySnapshot> {
+  const base: Omit<ImmutableDailySnapshot, 'integrityChecksum'> = {
+    snapshotVersion: 1,
+    lockType: 'LONDON_ASSESSMENT',
+    isImmutable: true,
+    instrument: params.instrument,
+    tradingDate: params.tradingDate,
+    sessionBoundary: params.sessionBoundary,
+    boundaryMode: params.boundaryMode,
+    boundaryTimezone: params.boundaryTimezone,
+    tradingDayBoundaryRule: params.tradingDayBoundaryRule,
+    lockedAtIso: params.lockedAtIso,
+    direction: params.direction,
+    strengthClass: params.strengthClass,
+    compositeScore: params.compositeScore,
+    directionStrength: params.directionStrength,
+    dataCoveragePct: params.dataCoveragePct,
+    anchorPrice: params.anchorPrice,
+    invalidationLevel: params.invalidationLevel,
+    rangeLow: params.rangeLow,
+    rangeHigh: params.rangeHigh,
+    londonAssessmentDelayMinutes: params.londonAssessmentDelayMinutes,
+    londonBarCountAtLock: params.londonBarCountAtLock,
+    londonBreakoutState: params.londonBreakoutState,
+    sessionScores: { ...params.sessionScores },
+    dominantEvidence: [...params.dominantEvidence],
+    conclusion: params.conclusion,
+  };
+  const full: ImmutableDailySnapshot = {
+    ...base,
+    integrityChecksum: computeSnapshotChecksum(base),
+  };
+  return deepFreeze(full);
+}
+
+const SNAPSHOT_ARCHIVE_INDEX_KEY = 'jini_immutable_snapshot_index_v1';
+const immutableSnapshotArchive = new Map<string, Readonly<ImmutableDailySnapshot>>();
+
+function getSnapshotArchiveKey(instrument: Instrument, tradingDate: string): string {
+  return `jini_immutable_daily_snapshot_v1_${instrument}_${tradingDate}`;
+}
+
+export function loadImmutableHistoricalSnapshot(
+  instrument: Instrument,
+  tradingDate: string
+): Readonly<ImmutableDailySnapshot> | null {
+  const memKey = `${instrument}_${tradingDate}`;
+  const cached = immutableSnapshotArchive.get(memKey);
+  if (cached && verifyImmutableSnapshotIntegrity(cached)) {
+    return cached;
+  }
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(getSnapshotArchiveKey(instrument, tradingDate));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ImmutableDailySnapshot;
+    if (
+      parsed &&
+      parsed.instrument === instrument &&
+      parsed.tradingDate === tradingDate &&
+      verifyImmutableSnapshotIntegrity(parsed)
+    ) {
+      const frozen = deepFreeze(parsed);
+      immutableSnapshotArchive.set(memKey, frozen);
+      return frozen;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveImmutableHistoricalSnapshot(
+  snapshot: ImmutableDailySnapshot
+): Readonly<ImmutableDailySnapshot> {
+  const memKey = `${snapshot.instrument}_${snapshot.tradingDate}`;
+  // WRITE-ONCE INVARIANT: Never overwrite an existing valid historical snapshot!
+  const existing = loadImmutableHistoricalSnapshot(snapshot.instrument, snapshot.tradingDate);
+  if (existing) {
+    return existing;
+  }
+
+  const verifiedSnap = verifyImmutableSnapshotIntegrity(snapshot)
+    ? deepFreeze(snapshot)
+    : createImmutableDailySnapshot(snapshot);
+  immutableSnapshotArchive.set(memKey, verifiedSnap);
+
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const storageKey = getSnapshotArchiveKey(verifiedSnap.instrument, verifiedSnap.tradingDate);
+      // Double-check localStorage write-once protection before writing
+      if (!window.localStorage.getItem(storageKey)) {
+        window.localStorage.setItem(storageKey, JSON.stringify(verifiedSnap));
+        const idxRaw = window.localStorage.getItem(SNAPSHOT_ARCHIVE_INDEX_KEY);
+        const idxList: string[] = idxRaw ? (JSON.parse(idxRaw) as string[]) : [];
+        if (!idxList.includes(memKey)) {
+          idxList.push(memKey);
+          window.localStorage.setItem(SNAPSHOT_ARCHIVE_INDEX_KEY, JSON.stringify(idxList));
+        }
+      }
+    }
+  } catch {
+    // Ignore storage quota errors while preserving in-memory immutable archive
+  }
+  return verifiedSnap;
+}
+
+export function listImmutableHistoricalSnapshots(
+  instrument?: Instrument
+): readonly Readonly<ImmutableDailySnapshot>[] {
+  const merged = new Map<string, Readonly<ImmutableDailySnapshot>>();
+  for (const [k, v] of immutableSnapshotArchive.entries()) {
+    if (!instrument || v.instrument === instrument) {
+      merged.set(k, v);
+    }
+  }
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const idxRaw = window.localStorage.getItem(SNAPSHOT_ARCHIVE_INDEX_KEY);
+      const idxList: string[] = idxRaw ? (JSON.parse(idxRaw) as string[]) : [];
+      for (const key of idxList) {
+        const [inst, date] = key.split('_') as [Instrument, string];
+        if (!inst || !date || (instrument && inst !== instrument)) continue;
+        if (!merged.has(key)) {
+          const loaded = loadImmutableHistoricalSnapshot(inst, date);
+          if (loaded) merged.set(key, loaded);
+        }
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  const sorted = Array.from(merged.values()).sort((a, b) =>
+    b.tradingDate.localeCompare(a.tradingDate)
+  );
+  return deepFreeze(sorted);
+}
+
+// =========================================================================
+// Local Session Lock Persistence (Preserves Initial Snapshot Immutability)
 // =========================================================================
 function getStorageKey(instrument: Instrument, tradingDate: string): string {
   return `jini_daily_direction_v3_session_${instrument}_${tradingDate}`;
 }
 
+function freezeSessionState(state: DailyDirectionSessionState): Readonly<DailyDirectionSessionState> {
+  return deepFreeze({
+    ...state,
+    initialEvidence: [...state.initialEvidence],
+    revisions: state.revisions.map((r) => ({
+      ...r,
+      triggerEvidence: [...r.triggerEvidence],
+    })),
+  });
+}
+
 export function loadDailyDirectionSession(
   instrument: Instrument,
   tradingDate: string
-): DailyDirectionSessionState | null {
+): Readonly<DailyDirectionSessionState> | null {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return null;
     const raw = window.localStorage.getItem(getStorageKey(instrument, tradingDate));
@@ -1320,9 +1660,30 @@ export function loadDailyDirectionSession(
       parsed &&
       parsed.instrument === instrument &&
       parsed.tradingDate === tradingDate &&
-      parsed.initialDirection
+      parsed.initialDirection &&
+      parsed.initialDirection !== 'INSUFFICIENT_DATA'
     ) {
-      return parsed;
+      const archived = loadImmutableHistoricalSnapshot(instrument, tradingDate);
+      if (archived) {
+        return freezeSessionState({
+          ...parsed,
+          initialDirection: archived.direction,
+          initialStrengthClass: archived.strengthClass,
+          initialClassification: archived.strengthClass,
+          initialCompositeScore: archived.compositeScore,
+          initialConclusion: archived.conclusion,
+          initialStrength: archived.directionStrength,
+          initialDataCoveragePct: archived.dataCoveragePct,
+          initialAnchorPrice: archived.anchorPrice,
+          initialInvalidationLevel: archived.invalidationLevel,
+          initialRangeLow: archived.rangeLow,
+          initialRangeHigh: archived.rangeHigh,
+          initialEvidence: [...archived.dominantEvidence],
+          initialTimestampIso: archived.lockedAtIso,
+          lockType: archived.lockType,
+        });
+      }
+      return freezeSessionState(parsed);
     }
     return null;
   } catch {
@@ -1333,9 +1694,30 @@ export function loadDailyDirectionSession(
 export function saveDailyDirectionSession(state: DailyDirectionSessionState): void {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
+    if (state.initialDirection === 'INSUFFICIENT_DATA') return;
+
+    const existing = loadDailyDirectionSession(state.instrument, state.tradingDate);
+    // Preserve existing initial* historical fields immutably; only allow active revisions to progress
+    const toPersist = existing
+      ? {
+          ...existing,
+          activeDirection: state.activeDirection,
+          activeStrengthClass: state.activeStrengthClass,
+          activeClassification: state.activeClassification,
+          activeInvalidationLevel: state.activeInvalidationLevel,
+          activeRangeLow: state.activeRangeLow,
+          activeRangeHigh: state.activeRangeHigh,
+          revisions:
+            state.revisions.length >= existing.revisions.length
+              ? state.revisions
+              : existing.revisions,
+          lastUpdatedIso: state.lastUpdatedIso,
+        }
+      : state;
+
     window.localStorage.setItem(
       getStorageKey(state.instrument, state.tradingDate),
-      JSON.stringify(state)
+      JSON.stringify(freezeSessionState(toPersist))
     );
   } catch {
     // Ignore storage quota errors
@@ -1458,10 +1840,538 @@ interface RawLiveEvaluation {
   formulaExplanation: string;
 }
 
+// =========================================================================
+// HIERARCHICAL LEVEL 2: Session-Specific Scoring Functions
+// (Strict Anti-Double-Counting: each session scores ONLY its owned window)
+// =========================================================================
+export function scoreAsiaPacificSession(params: {
+  asiaPacific: SessionWindowStats;
+  asiaBars: Candle[];
+  atrPct: number;
+  freshnessQuality: number;
+}): { score: number | null; q: number } {
+  const { asiaPacific, asiaBars, atrPct, freshnessQuality } = params;
+  if (!asiaPacific.available) return { score: null, q: 0 };
+  const asiaClv = calcBarsCLV(asiaBars);
+  const asiaRet = asiaPacific.returnFromPrevClosePct ?? asiaPacific.returnFromSessionOpenPct ?? 0;
+  const asiaFlowEval = scoreFlowWithAbsorption({
+    priceRetPct: asiaRet,
+    clv: asiaClv,
+    deltaRatioPct: asiaPacific.executedFlowAvailable ? asiaPacific.deltaRatioPct : null,
+    retScale: Math.max(0.45, atrPct * 0.5),
+  });
+  return {
+    score: asiaFlowEval.score,
+    q: Number(((asiaPacific.executedFlowAvailable ? 0.95 : 0.78) * freshnessQuality).toFixed(2)),
+  };
+}
+
+export function scoreLondonSession(params: {
+  instrument: Instrument;
+  london: SessionWindowStats;
+  londonBars: Candle[];
+  asiaPacific: SessionWindowStats;
+  dailyReturnPct: number;
+  rangePositionPct: number;
+  atrPct: number;
+  newYorkIsActiveNow: boolean;
+  nowSec: number;
+  londonAssessSec: number;
+  availableBuckets: MtfDeltaBucket[];
+  largeTrades: LargeTradeActivity;
+  orderBook: OrderBookSnapshot;
+  freshnessQuality: number;
+}): { score: number | null; q: number; londonBreakoutScore: number } {
+  const {
+    instrument,
+    london,
+    londonBars,
+    asiaPacific,
+    dailyReturnPct,
+    rangePositionPct,
+    atrPct,
+    newYorkIsActiveNow,
+    nowSec,
+    londonAssessSec,
+    availableBuckets,
+    largeTrades,
+    orderBook,
+    freshnessQuality,
+  } = params;
+
+  if (!london.available) return { score: null, q: 0, londonBreakoutScore: 0 };
+
+  const londonClv = calcBarsCLV(londonBars);
+  const lRetOpen = london.returnFromSessionOpenPct ?? 0;
+  const lRetPrev = london.returnFromPrevClosePct ?? dailyReturnPct;
+  const asiaRetPrev = asiaPacific.returnFromPrevClosePct ?? 0;
+
+  const assignLiveDomToLondon = london.isActiveNow && !newYorkIsActiveNow;
+  const londonShortBuckets = availableBuckets.filter(
+    (b) => b.timeframe === 'M5' || b.timeframe === 'M15'
+  );
+  const londonShortDelta =
+    londonShortBuckets.length > 0
+      ? londonShortBuckets.reduce((acc, b) => acc + b.deltaRatioPct, 0) /
+        londonShortBuckets.length
+      : null;
+  const activeLondonDelta =
+    london.executedFlowAvailable && london.deltaRatioPct !== null
+      ? london.deltaRatioPct
+      : assignLiveDomToLondon && londonShortDelta !== null
+      ? Number(londonShortDelta.toFixed(2))
+      : null;
+
+  const londonBreakoutScore = evaluateLondonBreakoutSignal({
+    breakoutState: london.breakoutState,
+    lRetOpenPct: lRetOpen,
+    londonCLV: londonClv,
+    asiaRetFromPrevPct: asiaRetPrev,
+    deltaRatioPct: activeLondonDelta,
+  });
+
+  const dayClv = (rangePositionPct / 100) * 2 - 1;
+  const insideRange = london.breakoutState === 'INSIDE_ASIA_RANGE';
+  const lPriceRaw = insideRange
+    ? tanhNorm(lRetOpen, Math.max(0.4, atrPct * 0.45)) * 0.3 +
+      tanhNorm(lRetPrev, Math.max(0.55, atrPct * 0.65)) * 0.5 +
+      dayClv * 100 * 0.2
+    : tanhNorm(lRetOpen, Math.max(0.35, atrPct * 0.42)) * 0.45 +
+      tanhNorm(lRetPrev, Math.max(0.55, atrPct * 0.65)) * 0.35 +
+      londonClv * 100 * 0.2;
+  const lPriceDamped =
+    instrument === 'BTCUSDT' && Math.abs(lRetOpen) > 2.4 ? lPriceRaw * 0.65 : lPriceRaw;
+
+  const lFlowEval = scoreFlowWithAbsorption({
+    priceRetPct: insideRange ? lRetPrev * 0.6 + lRetOpen * 0.4 : lRetOpen * 0.65 + lRetPrev * 0.35,
+    clv: insideRange ? dayClv : londonClv,
+    deltaRatioPct: activeLondonDelta,
+    retScale: Math.max(0.45, atrPct * 0.5),
+  });
+
+  const subScores: { s: number; w: number }[] = [
+    { s: lPriceDamped, w: 0.45 },
+    { s: lFlowEval.score, w: 0.35 },
+  ];
+  if (londonBreakoutScore !== 0) {
+    subScores.push({ s: londonBreakoutScore, w: 0.32 });
+  }
+
+  let qBase = activeLondonDelta !== null ? 0.92 : 0.8;
+  if (assignLiveDomToLondon && largeTrades.available) {
+    const totNot = largeTrades.largeBuyNotionalUsd + largeTrades.largeSellNotionalUsd;
+    const ratio = totNot > 0 ? (largeTrades.netLargeDeltaUsd / totNot) * 100 : 0;
+    subScores.push({ s: tanhNorm(ratio, 55), w: 0.14 });
+    qBase = Math.min(1, qBase + 0.05);
+  }
+  if (assignLiveDomToLondon && orderBook.available) {
+    subScores.push({ s: tanhNorm(orderBook.imbalancePct, 24), w: 0.1 });
+    qBase = Math.min(1, qBase + 0.03);
+  }
+
+  const wTot = subScores.reduce((a, b) => a + b.w, 0) || 1;
+  const score = clampScore(subScores.reduce((a, b) => a + (b.w / wTot) * b.s, 0));
+  const maturityMult = nowSec >= londonAssessSec ? 1.0 : 0.72;
+  const q = Number((Math.min(1, qBase) * maturityMult * freshnessQuality).toFixed(2));
+  return { score, q, londonBreakoutScore };
+}
+
+export function scoreHistoricalExternalContext(params: {
+  historicalFlow: HistoricalFlowContext & {
+    hasRealDelta: boolean;
+    d1Score: number;
+    d3Score: number;
+    d5Score: number;
+  };
+  externalFactors: ExternalFactorItem[];
+  freshnessQuality: number;
+}): {
+  score: number | null;
+  q: number;
+  pHistFlowScore: number | null;
+  pMacroScore: number | null;
+  validMacro: ExternalFactorItem[];
+} {
+  const { historicalFlow, externalFactors, freshnessQuality } = params;
+  const alreadyScoredInDerivs = new Set([
+    'btc_ob_imb',
+    'btc_large',
+    'btc_funding',
+    'btc_oi',
+    'btc_ls',
+  ]);
+  const validMacro = externalFactors.filter(
+    (x) =>
+      x.status !== 'UNAVAILABLE' &&
+      x.impactOnInstrument !== 'TANPA_BOBOT' &&
+      !alreadyScoredInDerivs.has(x.id)
+  );
+  const pHistFlowScore = historicalFlow.available
+    ? clampScore(
+        historicalFlow.d1Score * 0.5 + historicalFlow.d3Score * 0.3 + historicalFlow.d5Score * 0.2
+      )
+    : null;
+  const pMacroScore =
+    validMacro.length > 0
+      ? clampScore(
+          validMacro
+            .map((m): number =>
+              m.impactOnInstrument === 'BULLISH' ? 75 : m.impactOnInstrument === 'BEARISH' ? -75 : 0
+            )
+            .reduce((a, b) => a + b, 0) / validMacro.length
+        )
+      : null;
+
+  let score: number | null = null;
+  let q = 0;
+  if (pHistFlowScore !== null || pMacroScore !== null) {
+    const parts: { s: number; w: number; q: number }[] = [];
+    if (pHistFlowScore !== null) {
+      parts.push({ s: pHistFlowScore, w: 0.45, q: historicalFlow.hasRealDelta ? 1.0 : 0.8 });
+    }
+    if (pMacroScore !== null) {
+      parts.push({ s: pMacroScore, w: 0.55, q: 0.92 });
+    }
+    const wSum = parts.reduce((a, b) => a + b.w, 0) || 1;
+    score = clampScore(parts.reduce((a, b) => a + (b.w / wSum) * b.s, 0));
+    q = Number((parts.reduce((a, b) => a + (b.w / wSum) * b.q, 0) * freshnessQuality).toFixed(2));
+  }
+  return { score, q, pHistFlowScore, pMacroScore, validMacro };
+}
+
+export function scoreCrossSessionResponse(params: {
+  instrument: Instrument;
+  asiaPacific: SessionWindowStats;
+  london: SessionWindowStats;
+  londonBars: Candle[];
+  newYork: SessionWindowStats;
+  nyBars: Candle[];
+  dailyReturnPct: number;
+  rangePositionPct: number;
+  atrPct: number;
+  availableBuckets: MtfDeltaBucket[];
+  avgDeltaRatio: number;
+  avgPriceChg: number;
+  orderBook: OrderBookSnapshot;
+  largeTrades: LargeTradeActivity;
+  openInterest: Trade1DSignalResult['openInterest'];
+  fundingRate: Trade1DSignalResult['fundingRate'];
+  longShortRatio: Trade1DSignalResult['longShortRatio'];
+  liquidations: Trade1DSignalResult['liquidations'];
+  freshnessQuality: number;
+}): {
+  score: number | null;
+  q: number;
+  absorptionScore: number | null;
+  absorptionQ: number;
+  flowProgressionScore: number | null;
+  nyValidationScore: number | null;
+  p5Score: number | null;
+  p5Quality: number;
+  p5Summary: string;
+  p5Audit: string;
+  p6Score: number | null;
+  p6Quality: number;
+  p6Summary: string;
+  p6Audit: string;
+  p7Score: number | null;
+  p7Quality: number;
+  p7Summary: string;
+  p7Audit: string;
+  assignDomToCrossSession: boolean;
+  priceResponseSummary: Trade1DSignalResult['priceResponseSummary'];
+} {
+  const {
+    instrument,
+    asiaPacific,
+    london,
+    londonBars,
+    newYork,
+    nyBars,
+    dailyReturnPct,
+    rangePositionPct,
+    atrPct,
+    availableBuckets,
+    avgDeltaRatio,
+    avgPriceChg,
+    orderBook,
+    largeTrades,
+    openInterest,
+    fundingRate,
+    longShortRatio,
+    liquidations,
+    freshnessQuality,
+  } = params;
+
+  // 1. Cross-session OHLC progression & pure price-level breakout acceptance (NO London raw delta!)
+  let crossOhlcScore: number | null = null;
+  if (asiaPacific.available || london.available) {
+    const aRetPrev = asiaPacific.returnFromPrevClosePct ?? 0;
+    const lRetPrev = london.returnFromPrevClosePct ?? dailyReturnPct;
+    const lRetOpen = london.returnFromSessionOpenPct ?? 0;
+    const rangeBias = (rangePositionPct - 50) * 1.4;
+    const dailyAnchor = tanhNorm(dailyReturnPct, Math.max(0.45, atrPct * 0.55));
+
+    const pureOhlcBo = london.available
+      ? evaluateLondonBreakoutSignal({
+          breakoutState: london.breakoutState,
+          lRetOpenPct: lRetOpen,
+          londonCLV: calcBarsCLV(londonBars),
+          asiaRetFromPrevPct: aRetPrev,
+          deltaRatioPct: null, // Strictly OHLC-only here so London raw volume is NEVER double-counted!
+        })
+      : 0;
+
+    let progressionBias = 0;
+    if (london.available && asiaPacific.available) {
+      if (pureOhlcBo !== 0) {
+        progressionBias = pureOhlcBo;
+      } else if (Math.sign(lRetPrev) === Math.sign(aRetPrev) && Math.abs(lRetPrev) >= Math.abs(aRetPrev) * 0.85) {
+        progressionBias = tanhNorm(lRetPrev, Math.max(0.5, atrPct * 0.5)) * 0.85;
+      } else {
+        progressionBias = tanhNorm(lRetOpen, Math.max(0.4, atrPct * 0.4)) * 0.6 + rangeBias * 0.4;
+      }
+    } else {
+      progressionBias = dailyAnchor * 0.6 + rangeBias * 0.4;
+    }
+
+    crossOhlcScore = clampScore(progressionBias * 0.5 + dailyAnchor * 0.3 + rangeBias * 0.2);
+  }
+
+  // 2. Pure Price-vs-Delta Absorption & Response Efficiency (NEVER re-adds raw avgDeltaRatio!)
+  let priceResponseSummary: Trade1DSignalResult['priceResponseSummary'] = {
+    state: 'UNAVAILABLE',
+    explanation: 'Executed aggressor flow belum aktif; Cross-Session dihitung dari progresi struktur harga Asia → London.',
+  };
+  let absorptionScore: number | null = null;
+  let absorptionQ = 0;
+
+  if (availableBuckets.length > 0) {
+    const liqConfirm = orderBook.available ? 1 : 0.88;
+    const effectivePriceMove =
+      Math.abs(avgPriceChg) >= 0.04 ? avgPriceChg : dailyReturnPct * 0.35;
+    const priceConfirm = tanhNorm(effectivePriceMove, 0.45);
+    const rangeConfirm = (rangePositionPct - 50) * 1.2;
+
+    if (avgDeltaRatio >= 5 && effectivePriceMove >= 0.04 && rangePositionPct >= 45) {
+      priceResponseSummary = {
+        state: 'BUY_PRESSURE_SUCCEEDED',
+        explanation: `Aggressor BUY (+${avgDeltaRatio.toFixed(1)}% delta) terkonfirmasi oleh respons harga naik (${dailyReturnPct >= 0 ? '+' : ''}${dailyReturnPct.toFixed(2)}%), tanpa double-counting volume sesi.`,
+      };
+      absorptionScore = clampScore(priceConfirm * 0.7 + rangeConfirm * 0.3);
+    } else if (
+      avgDeltaRatio >= 2.5 &&
+      (effectivePriceMove <= -0.05 || dailyReturnPct <= -0.4 || rangePositionPct <= 28)
+    ) {
+      priceResponseSummary = {
+        state: 'BUY_ABSORPTION',
+        explanation: `BUY Absorption: Aggressor BUY (+${avgDeltaRatio.toFixed(1)}% delta) diserap dan harga tetap turun (${dailyReturnPct.toFixed(2)}%, posisi range ${rangePositionPct}%).`,
+      };
+      absorptionScore = clampScore(
+        (-52 - Math.min(28, avgDeltaRatio * 2.2)) *
+          (orderBook.available && orderBook.imbalancePct <= -5 ? 1.1 : 0.95)
+      );
+    } else if (avgDeltaRatio <= -5 && effectivePriceMove <= -0.04 && rangePositionPct <= 55) {
+      priceResponseSummary = {
+        state: 'SELL_PRESSURE_SUCCEEDED',
+        explanation: `Aggressor SELL (${avgDeltaRatio.toFixed(1)}% delta) terkonfirmasi oleh respons harga turun (${dailyReturnPct.toFixed(2)}%), tanpa double-counting volume sesi.`,
+      };
+      absorptionScore = clampScore(priceConfirm * 0.7 + rangeConfirm * 0.3);
+    } else if (
+      avgDeltaRatio <= -2.5 &&
+      (effectivePriceMove >= 0.05 || dailyReturnPct >= 0.4 || rangePositionPct >= 72)
+    ) {
+      priceResponseSummary = {
+        state: 'SELL_ABSORPTION',
+        explanation: `SELL Absorption: Aggressor SELL (${avgDeltaRatio.toFixed(1)}% delta) diserap oleh demand (${dailyReturnPct >= 0 ? '+' : ''}${dailyReturnPct.toFixed(2)}%).`,
+      };
+      absorptionScore = clampScore(
+        (52 + Math.min(28, Math.abs(avgDeltaRatio) * 2.2)) *
+          (orderBook.available && orderBook.imbalancePct >= 5 ? 1.1 : 0.95)
+      );
+    } else {
+      priceResponseSummary = {
+        state: 'BALANCED',
+        explanation: `Delta lintas timeframe (${avgDeltaRatio.toFixed(1)}%) seimbang dengan respons harga (${dailyReturnPct >= 0 ? '+' : ''}${dailyReturnPct.toFixed(2)}%).`,
+      };
+      absorptionScore = clampScore(priceConfirm * 0.75 + rangeConfirm * 0.25);
+    }
+    absorptionQ = Number((liqConfirm * freshnessQuality).toFixed(2));
+  } else if (crossOhlcScore !== null) {
+    priceResponseSummary = {
+      state:
+        crossOhlcScore >= 25
+          ? 'BUY_PRESSURE_SUCCEEDED'
+          : crossOhlcScore <= -25
+          ? 'SELL_PRESSURE_SUCCEEDED'
+          : 'BALANCED',
+      explanation: `Respons harga lintas sesi Asia→London (${dailyReturnPct >= 0 ? '+' : ''}${dailyReturnPct.toFixed(2)}% vs PrevClose, range pos ${rangePositionPct}%). L2 Executed Flow standby.`,
+    };
+  }
+
+  // 3. Cross-session delta shift (latestSessionDelta - asiaDelta)
+  let flowProgressionScore: number | null = null;
+  if (
+    asiaPacific.executedFlowAvailable &&
+    asiaPacific.deltaRatioPct !== null &&
+    (newYork.executedFlowAvailable || london.executedFlowAvailable)
+  ) {
+    const latestSess = newYork.executedFlowAvailable ? newYork : london;
+    const latestDelta = latestSess.deltaRatioPct!;
+    const latestRet = latestSess.returnFromSessionOpenPct ?? 0;
+    const shift = latestDelta - asiaPacific.deltaRatioPct;
+    if (Math.abs(latestRet) >= 0.25 && Math.sign(latestRet) !== Math.sign(latestDelta)) {
+      flowProgressionScore = clampScore(tanhNorm(latestRet, 0.45) * 0.8);
+    } else {
+      flowProgressionScore = clampScore(tanhNorm(shift, 18));
+    }
+  }
+
+  // 4. Exclusive New York monitoring & breakout validation ([nyOpenSec, dayEndSec))
+  let nyValidationScore: number | null = null;
+  if (newYork.available) {
+    const nyRet = newYork.returnFromSessionOpenPct ?? 0;
+    const nyClv = calcBarsCLV(nyBars);
+    const nyBo = evaluateLondonBreakoutSignal({
+      breakoutState: newYork.breakoutState,
+      lRetOpenPct: nyRet,
+      londonCLV: nyClv,
+      asiaRetFromPrevPct: asiaPacific.returnFromPrevClosePct ?? 0,
+    });
+    const nyFlowEval = scoreFlowWithAbsorption({
+      priceRetPct: nyRet,
+      clv: nyClv,
+      deltaRatioPct: newYork.executedFlowAvailable ? newYork.deltaRatioPct : null,
+      retScale: Math.max(0.45, atrPct * 0.45),
+    });
+    nyValidationScore = clampScore(
+      nyFlowEval.score * 0.65 + (nyBo !== 0 ? nyBo * 0.35 : nyFlowEval.score * 0.35)
+    );
+  }
+
+  // 5. Derivatives & Non-Overlapping DOM/LargeTrades
+  let p7Score: number | null = null;
+  let p7Quality = 0;
+  let p7Summary =
+    instrument === 'XAUUSD' ? 'COMEX / MT5 OI belum tersedia.' : 'Data derivatif Futures belum tersedia.';
+  let p7Audit = 'UNAVAILABLE';
+  if (instrument === 'BTCUSDT') {
+    const derivParts: number[] = [];
+    const derivNotes: string[] = [];
+    let subFeeds = 0;
+    if (fundingRate.available && fundingRate.ratePct !== null) {
+      subFeeds++;
+      derivParts.push(
+        fundingRate.ratePct > 0.03 ? -55 : fundingRate.ratePct < -0.01 ? 55 : fundingRate.ratePct > 0.005 ? 12 : 0
+      );
+      derivNotes.push(`FR ${fundingRate.ratePct >= 0 ? '+' : ''}${fundingRate.ratePct}%`);
+    }
+    if (longShortRatio.available && longShortRatio.ratio !== null) {
+      subFeeds++;
+      derivParts.push(longShortRatio.ratio > 1.8 ? -50 : longShortRatio.ratio < 0.85 ? 50 : 0);
+      derivNotes.push(`L/S ${longShortRatio.ratio}x`);
+    }
+    if (openInterest.available) {
+      subFeeds++;
+      derivNotes.push(`OI ${openInterest.trend}`);
+    }
+    if (liquidations.available) {
+      subFeeds++;
+      derivNotes.push('Liq LIVE');
+    }
+    if (derivParts.length > 0 || openInterest.available) {
+      const base = derivParts.length > 0 ? derivParts.reduce((a, b) => a + b, 0) / derivParts.length : 0;
+      const mult = openInterest.available && openInterest.trend === 'INCREASING' ? 1.08 : 0.95;
+      p7Score = clampScore(base * mult);
+      p7Quality = Number((Math.min(1, 0.35 + (subFeeds / 4) * 0.65) * freshnessQuality).toFixed(2));
+      p7Summary = derivNotes.join(' · ');
+      p7Audit = `Perp Futures terpisah dari Spot (${subFeeds}/4 metrik); bebas bias HTF`;
+    }
+  } else if (openInterest.available) {
+    const chg = openInterest.changePct ?? 0;
+    const dailySign = Math.abs(dailyReturnPct) >= 0.05 ? Math.sign(dailyReturnPct) : 0;
+    p7Score = clampScore(dailySign * Math.min(45, Math.abs(chg) * 12));
+    p7Quality = Number((0.75 * freshnessQuality).toFixed(2));
+    p7Summary = `COMEX/MT5 OI ${openInterest.valueDisplay} (${chg >= 0 ? '+' : ''}${chg}%)`;
+    p7Audit = 'Partisipasi OI terhadap pergerakan harian aktual (bukan D1 historis)';
+  }
+
+  const assignDomToCrossSession = !london.isActiveNow || newYork.isActiveNow;
+  let p5Score: number | null = null;
+  let p5Quality = 0;
+  let p5Summary = 'Feed transaksi ukuran besar belum tersedia.';
+  let p5Audit = 'UNAVAILABLE';
+  if (largeTrades.available) {
+    const tot = largeTrades.largeBuyNotionalUsd + largeTrades.largeSellNotionalUsd;
+    const totCount = largeTrades.largeBuyCount + largeTrades.largeSellCount;
+    const ratio = tot > 0 ? largeTrades.netLargeDeltaUsd / tot : 0;
+    p5Score = clampScore(tanhNorm(ratio * 100, 55) * (largeTrades.staggeredExecutionDetected ? 1.05 : 0.8));
+    p5Quality = Number(((totCount >= 5 && largeTrades.staggeredExecutionDetected ? 0.92 : 0.72) * freshnessQuality).toFixed(2));
+    p5Summary = `${largeTrades.largeBuyCount} BUY ($${Math.round(largeTrades.largeBuyNotionalUsd / 1000)}k) vs ${largeTrades.largeSellCount} SELL ($${Math.round(largeTrades.largeSellNotionalUsd / 1000)}k)`;
+    p5Audit = `Transaksi besar >=$${largeTrades.thresholdUsd.toLocaleString()} · Identitas pelaku tidak diketahui`;
+  }
+
+  let p6Score: number | null = null;
+  let p6Quality = 0;
+  let p6Summary = 'Order book L2 belum tersedia.';
+  let p6Audit = 'UNAVAILABLE';
+  if (orderBook.available) {
+    p6Score = clampScore(tanhNorm(orderBook.imbalancePct, 24));
+    p6Quality = Number((0.85 * freshnessQuality).toFixed(2));
+    p6Summary = `OBI ${orderBook.imbalancePct >= 0 ? '+' : ''}${orderBook.imbalancePct}% (${orderBook.absorptionSignal})`;
+    p6Audit = `${orderBook.source} · Likuiditas pasif (q=${p6Quality})`;
+  }
+
+  const crossParts: { s: number; w: number; q: number }[] = [];
+  if (crossOhlcScore !== null) crossParts.push({ s: crossOhlcScore, w: absorptionScore !== null ? 0.25 : 0.65, q: 0.74 });
+  if (absorptionScore !== null) crossParts.push({ s: absorptionScore, w: 0.35, q: absorptionQ });
+  if (flowProgressionScore !== null) crossParts.push({ s: flowProgressionScore, w: 0.2, q: 0.9 });
+  if (nyValidationScore !== null) crossParts.push({ s: nyValidationScore, w: 0.28, q: 0.92 });
+  if (p7Score !== null) crossParts.push({ s: p7Score, w: 0.12, q: p7Quality });
+  if (assignDomToCrossSession && p5Score !== null) crossParts.push({ s: p5Score, w: 0.1, q: p5Quality });
+  if (assignDomToCrossSession && p6Score !== null) crossParts.push({ s: p6Score, w: 0.08, q: p6Quality });
+
+  let score: number | null = null;
+  let q = 0;
+  if (crossParts.length > 0) {
+    const wSum = crossParts.reduce((a, b) => a + b.w, 0) || 1;
+    score = clampScore(crossParts.reduce((a, b) => a + (b.w / wSum) * b.s, 0));
+    const l2Bonus =
+      (absorptionScore !== null ? 0.12 : 0) +
+      (flowProgressionScore !== null ? 0.05 : 0) +
+      (p7Score !== null ? 0.05 : 0);
+    const baseCrossQ = crossParts.reduce((a, b) => a + (b.w / wSum) * b.q, 0);
+    q = Number((Math.min(0.98, baseCrossQ + l2Bonus) * freshnessQuality).toFixed(2));
+  }
+
+  return {
+    score,
+    q,
+    absorptionScore,
+    absorptionQ,
+    flowProgressionScore,
+    nyValidationScore,
+    p5Score,
+    p5Quality,
+    p5Summary,
+    p5Audit,
+    p6Score,
+    p6Quality,
+    p6Summary,
+    p6Audit,
+    p7Score,
+    p7Quality,
+    p7Summary,
+    p7Audit,
+    assignDomToCrossSession,
+    priceResponseSummary,
+  };
+}
+
 function evaluateSessionBasedLive(
   payload: MarketPayload,
   nowMs: number,
-  scheduleConfig?: SessionScheduleConfig
+  scheduleConfig?: SessionScheduleConfig | ConfigurableSessionSchedule
 ): RawLiveEvaluation {
   const {
     instrument,
@@ -1485,7 +2395,7 @@ function evaluateSessionBasedLive(
     sourceLabel,
   } = payload;
 
-  const schedule = scheduleConfig ?? getDefaultSessionSchedule(instrument);
+  const schedule = resolveScheduleConfig(instrument, scheduleConfig);
   const nowSec = Math.floor(nowMs / 1000);
   const nowIso = new Date(nowMs).toISOString();
 
@@ -1561,22 +2471,35 @@ function evaluateSessionBasedLive(
   const shortTermTrend: 'BULLISH' | 'BEARISH' | 'SIDEWAYS' =
     shortScore >= 16 ? 'BULLISH' : shortScore <= -16 ? 'BEARISH' : 'SIDEWAYS';
 
-  // London Assessment Readiness Gate (NEVER lock at exact 08:00 Open!)
+  // Minimum London Evidence Threshold Gate (NEVER lock at exact 08:00 Open!)
+  const minDelayMinutes = Math.max(15, schedule.londonAssessmentDelayMinutes);
+  const minLondonBars = Math.max(1, schedule.minLondonBars ?? 2);
   const elapsedLondonMin =
     nowSec >= dayContext.londonOpenSec ? Math.floor((nowSec - dayContext.londonOpenSec) / 60) : 0;
-  const minLondonBars = 2; // >= 2 M15 bars (30m+) or >= 1 H1 bar if M15 absent
   const londonHasMinBars =
     londonBars.length >= minLondonBars || (m15Candles.length === 0 && londonBars.length >= 1);
-  const londonAssessmentReady =
-    nowSec >= dayContext.londonAssessSec && londonHasMinBars && realizedDaily.available;
+  const londonHasPriceRange =
+    london.available &&
+    london.highPrice !== null &&
+    london.lowPrice !== null &&
+    london.highPrice > london.lowPrice;
+  const londonAssessmentGateBase =
+    nowSec >= dayContext.londonAssessSec &&
+    londonHasMinBars &&
+    londonHasPriceRange &&
+    realizedDaily.available;
 
   let londonAssessmentReason = '';
   if (nowSec < dayContext.londonOpenSec) {
     londonAssessmentReason = `Menunggu London Open (08:00 ${schedule.londonTz}). Saat ini hanya konteks Asia-Pacific.`;
-  } else if (!londonAssessmentReady) {
-    londonAssessmentReason = `Sesi London baru berjalan ${elapsedLondonMin}/${schedule.londonAssessmentDelayMinutes} menit (${londonBars.length} bar). Menunggu bukti minimum breakout/flow sebelum menetapkan Initial Daily Direction.`;
+  } else if (!londonHasMinBars) {
+    londonAssessmentReason = `Bar sesi London baru ${londonBars.length}/${minLondonBars}. Menunggu kecukupan bar & bukti flow sebelum menetapkan Initial Daily Direction.`;
+  } else if (nowSec < dayContext.londonAssessSec) {
+    londonAssessmentReason = `Sesi London baru berjalan ${elapsedLondonMin}/${minDelayMinutes} menit (${londonBars.length} bar). Menunggu ambang waktu minimum bukti London.`;
+  } else if (!londonHasPriceRange || !realizedDaily.available) {
+    londonAssessmentReason = 'Menunggu terbentuknya rentang harga sesi London & referensi penutupan harian sebelumnya.';
   } else {
-    londonAssessmentReason = `Bukti minimum London terpenuhi (${londonBars.length} bar · >=${schedule.londonAssessmentDelayMinutes}m pasca 08:00 ${schedule.londonTz}).`;
+    londonAssessmentReason = `Bukti minimum London terpenuhi (${londonBars.length} bar · >=${minDelayMinutes}m pasca 08:00 ${schedule.londonTz}).`;
   }
 
   // ATR14% normalization scale
@@ -1633,399 +2556,87 @@ function evaluateSessionBasedLive(
   const dataCompletenessPct = Math.round((coreFeedsPresent / 5) * 100);
 
   // =========================================================================
-  // HIERARCHICAL LAYER 1 & 2: Compute Each Session Component Exclusively
+  // HIERARCHICAL LEVEL 2: Compute Each Session Score Independently (No Double Counting)
   // =========================================================================
   const specs = getSessionWeightSpecs(instrument);
 
-  // --- Component 1: ASIA_PACIFIC (Gold 20% / BTC 25%) ---
-  const asiaClv = asiaPacific.available ? calcBarsCLV(asiaBars) : 0;
-  let asiaScore: number | null = null;
-  let asiaQ = 0;
-  if (asiaPacific.available) {
-    const asiaRet = asiaPacific.returnFromPrevClosePct ?? asiaPacific.returnFromSessionOpenPct ?? 0;
-    const asiaFlowEval = scoreFlowWithAbsorption({
-      priceRetPct: asiaRet,
-      clv: asiaClv,
-      deltaRatioPct: asiaPacific.executedFlowAvailable ? asiaPacific.deltaRatioPct : null,
-      retScale: Math.max(0.45, atrPct * 0.5),
-    });
-    asiaScore = asiaFlowEval.score;
-    asiaQ = Number(
-      ((asiaPacific.executedFlowAvailable ? 0.95 : 0.78) * freshnessQuality).toFixed(2)
-    );
-  }
+  const { score: asiaScore, q: asiaQ } = scoreAsiaPacificSession({
+    asiaPacific,
+    asiaBars,
+    atrPct,
+    freshnessQuality,
+  });
 
-  // --- Component 2: LONDON (Gold 40% / BTC 35%) ---
-  const londonClv = london.available ? calcBarsCLV(londonBars) : 0;
-  let londonScore: number | null = null;
-  let londonQ = 0;
-  let londonBreakoutScore = 0;
-  if (london.available) {
-    const lRetOpen = london.returnFromSessionOpenPct ?? 0;
-    const lRetPrev = london.returnFromPrevClosePct ?? dailyReturnPct;
-    const asiaRetPrev = asiaPacific.returnFromPrevClosePct ?? 0;
+  const { score: londonScore, q: londonQ } = scoreLondonSession({
+    instrument,
+    london,
+    londonBars,
+    asiaPacific,
+    dailyReturnPct,
+    rangePositionPct,
+    atrPct,
+    newYorkIsActiveNow: newYork.isActiveNow,
+    nowSec,
+    londonAssessSec: dayContext.londonAssessSec,
+    availableBuckets,
+    largeTrades,
+    orderBook,
+    freshnessQuality,
+  });
 
-    const assignLiveDomToLondon = london.isActiveNow && !newYork.isActiveNow;
-    const londonShortBuckets = availableBuckets.filter(
-      (b) => b.timeframe === 'M5' || b.timeframe === 'M15'
-    );
-    const londonShortDelta =
-      londonShortBuckets.length > 0
-        ? londonShortBuckets.reduce((acc, b) => acc + b.deltaRatioPct, 0) /
-          londonShortBuckets.length
-        : null;
-    const activeLondonDelta =
-      london.executedFlowAvailable && london.deltaRatioPct !== null
-        ? london.deltaRatioPct
-        : assignLiveDomToLondon && londonShortDelta !== null
-        ? Number(londonShortDelta.toFixed(2))
-        : null;
+  const {
+    score: histExtScore,
+    q: histExtQ,
+    pHistFlowScore,
+    pMacroScore,
+    validMacro,
+  } = scoreHistoricalExternalContext({
+    historicalFlow,
+    externalFactors,
+    freshnessQuality,
+  });
 
-    londonBreakoutScore = evaluateLondonBreakoutSignal({
-      breakoutState: london.breakoutState,
-      lRetOpenPct: lRetOpen,
-      londonCLV: londonClv,
-      asiaRetFromPrevPct: asiaRetPrev,
-      deltaRatioPct: activeLondonDelta,
-    });
-
-    // When INSIDE_ASIA_RANGE, anchor London heavily to cumulative move vs PrevClose & full-day CLV
-    const dayClv = (rangePositionPct / 100) * 2 - 1;
-    const insideRange = london.breakoutState === 'INSIDE_ASIA_RANGE';
-    const lPriceRaw = insideRange
-      ? tanhNorm(lRetOpen, Math.max(0.4, atrPct * 0.45)) * 0.3 +
-        tanhNorm(lRetPrev, Math.max(0.55, atrPct * 0.65)) * 0.5 +
-        dayClv * 100 * 0.2
-      : tanhNorm(lRetOpen, Math.max(0.35, atrPct * 0.42)) * 0.45 +
-        tanhNorm(lRetPrev, Math.max(0.55, atrPct * 0.65)) * 0.35 +
-        londonClv * 100 * 0.2;
-    const lPriceDamped =
-      instrument === 'BTCUSDT' && Math.abs(lRetOpen) > 2.4
-        ? lPriceRaw * 0.65
-        : lPriceRaw;
-
-    const lFlowEval = scoreFlowWithAbsorption({
-      priceRetPct: insideRange ? lRetPrev * 0.6 + lRetOpen * 0.4 : lRetOpen * 0.65 + lRetPrev * 0.35,
-      clv: insideRange ? dayClv : londonClv,
-      deltaRatioPct: activeLondonDelta,
-      retScale: Math.max(0.45, atrPct * 0.5),
-    });
-
-    const subScores: { s: number; w: number }[] = [
-      { s: lPriceDamped, w: 0.45 },
-      { s: lFlowEval.score, w: 0.35 },
-    ];
-    if (londonBreakoutScore !== 0) {
-      subScores.push({ s: londonBreakoutScore, w: 0.32 });
-    }
-
-    let qBase = activeLondonDelta !== null ? 0.92 : 0.80;
-    if (assignLiveDomToLondon && largeTrades.available) {
-      const totNot = largeTrades.largeBuyNotionalUsd + largeTrades.largeSellNotionalUsd;
-      const ratio = totNot > 0 ? (largeTrades.netLargeDeltaUsd / totNot) * 100 : 0;
-      subScores.push({ s: tanhNorm(ratio, 55), w: 0.14 });
-      qBase = Math.min(1, qBase + 0.05);
-    }
-    if (assignLiveDomToLondon && orderBook.available) {
-      subScores.push({ s: tanhNorm(orderBook.imbalancePct, 24), w: 0.1 });
-      qBase = Math.min(1, qBase + 0.03);
-    }
-
-    const wTot = subScores.reduce((a, b) => a + b.w, 0) || 1;
-    londonScore = clampScore(subScores.reduce((a, b) => a + (b.w / wTot) * b.s, 0));
-    const maturityMult = nowSec >= dayContext.londonAssessSec ? 1.0 : 0.72;
-    londonQ = Number((Math.min(1, qBase) * maturityMult * freshnessQuality).toFixed(2));
-  }
-
-  // --- Component 3: HISTORICAL_EXTERNAL (Gold 15% / BTC 15%) ---
-  const alreadyScoredInDerivs = new Set([
-    'btc_ob_imb',
-    'btc_large',
-    'btc_funding',
-    'btc_oi',
-    'btc_ls',
-  ]);
-  const validMacro = externalFactors.filter(
-    (x) =>
-      x.status !== 'UNAVAILABLE' &&
-      x.impactOnInstrument !== 'TANPA_BOBOT' &&
-      !alreadyScoredInDerivs.has(x.id)
-  );
-  const pHistFlowScore = historicalFlow.available
-    ? clampScore(
-        historicalFlow.d1Score * 0.5 + historicalFlow.d3Score * 0.3 + historicalFlow.d5Score * 0.2
-      )
-    : null;
-  const pMacroScore =
-    validMacro.length > 0
-      ? clampScore(
-          validMacro
-            .map((m): number =>
-              m.impactOnInstrument === 'BULLISH' ? 75 : m.impactOnInstrument === 'BEARISH' ? -75 : 0
-            )
-            .reduce((a, b) => a + b, 0) / validMacro.length
-        )
-      : null;
-
-  let histExtScore: number | null = null;
-  let histExtQ = 0;
-  if (pHistFlowScore !== null || pMacroScore !== null) {
-    const parts: { s: number; w: number; q: number }[] = [];
-    if (pHistFlowScore !== null) {
-      parts.push({ s: pHistFlowScore, w: 0.45, q: historicalFlow.hasRealDelta ? 1.0 : 0.8 });
-    }
-    if (pMacroScore !== null) {
-      parts.push({ s: pMacroScore, w: 0.55, q: 0.92 });
-    }
-    const wSum = parts.reduce((a, b) => a + b.w, 0) || 1;
-    histExtScore = clampScore(parts.reduce((a, b) => a + (b.w / wSum) * b.s, 0));
-    histExtQ = Number(
-      (parts.reduce((a, b) => a + (b.w / wSum) * b.q, 0) * freshnessQuality).toFixed(2)
-    );
-  }
-
-  // --- Component 4: CROSS_SESSION Flow & Price Response (Gold 25% / BTC 25%) ---
-  // STRICT ANTI-DOUBLE-COUNTING: Never re-sum or re-weight raw Asia/London directional delta!
-  // Measures strictly: (1) cross-session OHLC trajectory, (2) pure price-vs-delta absorption /
-  // response efficiency, (3) cross-session delta shift (latestSession - Asia), (4) exclusive
-  // New York session validation, and (5) non-overlapping DOM/Derivatives.
-  let crossOhlcScore: number | null = null;
-  if (asiaPacific.available || london.available) {
-    const aRetPrev = asiaPacific.returnFromPrevClosePct ?? 0;
-    const lRetPrev = london.returnFromPrevClosePct ?? dailyReturnPct;
-    const lRetOpen = london.returnFromSessionOpenPct ?? 0;
-    const rangeBias = (rangePositionPct - 50) * 1.4; // -70 to +70
-    const dailyAnchor = tanhNorm(dailyReturnPct, Math.max(0.45, atrPct * 0.55));
-
-    // Progression: did London expand or reverse Asia relative to PrevClose?
-    let progressionBias = 0;
-    if (london.available && asiaPacific.available) {
-      if (londonBreakoutScore !== 0) {
-        progressionBias = londonBreakoutScore;
-      } else if (Math.sign(lRetPrev) === Math.sign(aRetPrev) && Math.abs(lRetPrev) >= Math.abs(aRetPrev) * 0.85) {
-        progressionBias = tanhNorm(lRetPrev, Math.max(0.5, atrPct * 0.5)) * 0.85;
-      } else {
-        progressionBias = tanhNorm(lRetOpen, Math.max(0.4, atrPct * 0.4)) * 0.6 + rangeBias * 0.4;
-      }
-    } else {
-      progressionBias = dailyAnchor * 0.6 + rangeBias * 0.4;
-    }
-
-    crossOhlcScore = clampScore(progressionBias * 0.5 + dailyAnchor * 0.3 + rangeBias * 0.2);
-  }
-
-  let priceResponseSummary: Trade1DSignalResult['priceResponseSummary'] = {
-    state: 'UNAVAILABLE',
-    explanation: 'Executed aggressor flow belum aktif; Cross-Session dihitung dari progresi struktur harga Asia → London.',
-  };
-  let absorptionScore: number | null = null;
-  let absorptionQ = 0;
-
-  if (availableBuckets.length > 0) {
-    const liqConfirm = orderBook.available ? 1 : 0.88;
-    const effectivePriceMove =
-      Math.abs(avgPriceChg) >= 0.04 ? avgPriceChg : dailyReturnPct * 0.35;
-    const priceConfirm = tanhNorm(effectivePriceMove, 0.45);
-    const rangeConfirm = (rangePositionPct - 50) * 1.2;
-
-    if (avgDeltaRatio >= 5 && effectivePriceMove >= 0.04 && rangePositionPct >= 45) {
-      priceResponseSummary = {
-        state: 'BUY_PRESSURE_SUCCEEDED',
-        explanation: `Aggressor BUY (+${avgDeltaRatio.toFixed(1)}% delta) terkonfirmasi oleh respons harga naik (${dailyReturnPct >= 0 ? '+' : ''}${dailyReturnPct.toFixed(2)}%), tanpa double-counting volume sesi.`,
-      };
-      // Score price-response confirmation & range efficiency ONLY (do NOT re-weight avgDeltaRatio!)
-      absorptionScore = clampScore(priceConfirm * 0.7 + rangeConfirm * 0.3);
-    } else if (
-      avgDeltaRatio >= 2.5 &&
-      (effectivePriceMove <= -0.05 || dailyReturnPct <= -0.4 || rangePositionPct <= 28)
-    ) {
-      priceResponseSummary = {
-        state: 'BUY_ABSORPTION',
-        explanation: `BUY Absorption: Aggressor BUY (+${avgDeltaRatio.toFixed(1)}% delta) diserap dan harga tetap turun (${dailyReturnPct.toFixed(2)}%, posisi range ${rangePositionPct}%).`,
-      };
-      absorptionScore = clampScore(
-        (-52 - Math.min(28, avgDeltaRatio * 2.2)) *
-          (orderBook.available && orderBook.imbalancePct <= -5 ? 1.1 : 0.95)
-      );
-    } else if (avgDeltaRatio <= -5 && effectivePriceMove <= -0.04 && rangePositionPct <= 55) {
-      priceResponseSummary = {
-        state: 'SELL_PRESSURE_SUCCEEDED',
-        explanation: `Aggressor SELL (${avgDeltaRatio.toFixed(1)}% delta) terkonfirmasi oleh respons harga turun (${dailyReturnPct.toFixed(2)}%), tanpa double-counting volume sesi.`,
-      };
-      // Score price-response confirmation & range efficiency ONLY (do NOT re-weight avgDeltaRatio!)
-      absorptionScore = clampScore(priceConfirm * 0.7 + rangeConfirm * 0.3);
-    } else if (
-      avgDeltaRatio <= -2.5 &&
-      (effectivePriceMove >= 0.05 || dailyReturnPct >= 0.4 || rangePositionPct >= 72)
-    ) {
-      priceResponseSummary = {
-        state: 'SELL_ABSORPTION',
-        explanation: `SELL Absorption: Aggressor SELL (${avgDeltaRatio.toFixed(1)}% delta) diserap oleh demand (${dailyReturnPct >= 0 ? '+' : ''}${dailyReturnPct.toFixed(2)}%).`,
-      };
-      absorptionScore = clampScore(
-        (52 + Math.min(28, Math.abs(avgDeltaRatio) * 2.2)) *
-          (orderBook.available && orderBook.imbalancePct >= 5 ? 1.1 : 0.95)
-      );
-    } else {
-      priceResponseSummary = {
-        state: 'BALANCED',
-        explanation: `Delta lintas timeframe (${avgDeltaRatio.toFixed(1)}%) seimbang dengan respons harga (${dailyReturnPct >= 0 ? '+' : ''}${dailyReturnPct.toFixed(2)}%).`,
-      };
-      absorptionScore = clampScore(priceConfirm * 0.75 + rangeConfirm * 0.25);
-    }
-    absorptionQ = Number((liqConfirm * freshnessQuality).toFixed(2));
-  } else if (crossOhlcScore !== null) {
-    // Price-action response state when L2 aggressor flow is standby (e.g. Yahoo XAUUSD without MT5 push)
-    priceResponseSummary = {
-      state:
-        crossOhlcScore >= 25
-          ? 'BUY_PRESSURE_SUCCEEDED'
-          : crossOhlcScore <= -25
-          ? 'SELL_PRESSURE_SUCCEEDED'
-          : 'BALANCED',
-      explanation: `Respons harga lintas sesi Asia→London (${dailyReturnPct >= 0 ? '+' : ''}${dailyReturnPct.toFixed(2)}% vs PrevClose, range pos ${rangePositionPct}%). L2 Executed Flow standby.`,
-    };
-  }
-
-  // Cross-session delta shift (latestSessionDelta - asiaDelta — measures acceleration, NOT summed volume!)
-  let flowProgressionScore: number | null = null;
-  if (
-    asiaPacific.executedFlowAvailable &&
-    asiaPacific.deltaRatioPct !== null &&
-    (newYork.executedFlowAvailable || london.executedFlowAvailable)
-  ) {
-    const latestSess = newYork.executedFlowAvailable ? newYork : london;
-    const latestDelta = latestSess.deltaRatioPct!;
-    const latestRet = latestSess.returnFromSessionOpenPct ?? 0;
-    const shift = latestDelta - asiaPacific.deltaRatioPct;
-    // If latest session delta opposes latest session price move, treat shift as absorbed
-    if (Math.abs(latestRet) >= 0.25 && Math.sign(latestRet) !== Math.sign(latestDelta)) {
-      flowProgressionScore = clampScore(tanhNorm(latestRet, 0.45) * 0.8);
-    } else {
-      flowProgressionScore = clampScore(tanhNorm(shift, 18));
-    }
-  }
-
-  // NY monitoring & breakout validation (exclusively NY bars when NY session active)
-  let nyValidationScore: number | null = null;
-  if (newYork.available) {
-    const nyRet = newYork.returnFromSessionOpenPct ?? 0;
-    const nyClv = calcBarsCLV(nyBars);
-    const nyBo = evaluateLondonBreakoutSignal({
-      breakoutState: newYork.breakoutState,
-      lRetOpenPct: nyRet,
-      londonCLV: nyClv,
-      asiaRetFromPrevPct: asiaPacific.returnFromPrevClosePct ?? 0,
-    });
-    const nyFlowEval = scoreFlowWithAbsorption({
-      priceRetPct: nyRet,
-      clv: nyClv,
-      deltaRatioPct: newYork.executedFlowAvailable ? newYork.deltaRatioPct : null,
-      retScale: Math.max(0.45, atrPct * 0.45),
-    });
-    nyValidationScore = clampScore(
-      nyFlowEval.score * 0.65 + (nyBo !== 0 ? nyBo * 0.35 : nyFlowEval.score * 0.35)
-    );
-  }
-
-  // Derivatives / COMEX (P7 — NEVER uses historical HTF p1Sign! Uses realized daily move if OI participation context)
-  let p7Score: number | null = null;
-  let p7Quality = 0;
-  let p7Summary =
-    instrument === 'XAUUSD' ? 'COMEX / MT5 OI belum tersedia.' : 'Data derivatif Futures belum tersedia.';
-  let p7Audit = 'UNAVAILABLE';
-  if (instrument === 'BTCUSDT') {
-    const derivParts: number[] = [];
-    const derivNotes: string[] = [];
-    let subFeeds = 0;
-    if (fundingRate.available && fundingRate.ratePct !== null) {
-      subFeeds++;
-      derivParts.push(
-        fundingRate.ratePct > 0.03 ? -55 : fundingRate.ratePct < -0.01 ? 55 : fundingRate.ratePct > 0.005 ? 12 : 0
-      );
-      derivNotes.push(`FR ${fundingRate.ratePct >= 0 ? '+' : ''}${fundingRate.ratePct}%`);
-    }
-    if (longShortRatio.available && longShortRatio.ratio !== null) {
-      subFeeds++;
-      derivParts.push(longShortRatio.ratio > 1.8 ? -50 : longShortRatio.ratio < 0.85 ? 50 : 0);
-      derivNotes.push(`L/S ${longShortRatio.ratio}x`);
-    }
-    if (openInterest.available) {
-      subFeeds++;
-      derivNotes.push(`OI ${openInterest.trend}`);
-    }
-    if (liquidations.available) {
-      subFeeds++;
-      derivNotes.push('Liq LIVE');
-    }
-    if (derivParts.length > 0 || openInterest.available) {
-      const base = derivParts.length > 0 ? derivParts.reduce((a, b) => a + b, 0) / derivParts.length : 0;
-      const mult = openInterest.available && openInterest.trend === 'INCREASING' ? 1.08 : 0.95;
-      p7Score = clampScore(base * mult);
-      p7Quality = Number((Math.min(1, 0.35 + (subFeeds / 4) * 0.65) * freshnessQuality).toFixed(2));
-      p7Summary = derivNotes.join(' · ');
-      p7Audit = `Perp Futures terpisah dari Spot (${subFeeds}/4 metrik); bebas bias HTF`;
-    }
-  } else if (openInterest.available) {
-    const chg = openInterest.changePct ?? 0;
-    const dailySign =
-      Math.abs(dailyReturnPct) >= 0.05 ? Math.sign(dailyReturnPct) : 0;
-    p7Score = clampScore(dailySign * Math.min(45, Math.abs(chg) * 12));
-    p7Quality = Number((0.75 * freshnessQuality).toFixed(2));
-    p7Summary = `COMEX/MT5 OI ${openInterest.valueDisplay} (${chg >= 0 ? '+' : ''}${chg}%)`;
-    p7Audit = 'Partisipasi OI terhadap pergerakan harian aktual (bukan D1 historis)';
-  }
-
-  // OBI & Large Trade scores for NY/Cross-session ONLY if NOT already assigned exclusively to London
-  const assignDomToCrossSession = !london.isActiveNow || newYork.isActiveNow;
-  let p5Score: number | null = null;
-  let p5Quality = 0;
-  let p5Summary = 'Feed transaksi ukuran besar belum tersedia.';
-  let p5Audit = 'UNAVAILABLE';
-  if (largeTrades.available) {
-    const tot = largeTrades.largeBuyNotionalUsd + largeTrades.largeSellNotionalUsd;
-    const totCount = largeTrades.largeBuyCount + largeTrades.largeSellCount;
-    const ratio = tot > 0 ? largeTrades.netLargeDeltaUsd / tot : 0;
-    p5Score = clampScore(tanhNorm(ratio * 100, 55) * (largeTrades.staggeredExecutionDetected ? 1.05 : 0.8));
-    p5Quality = Number(((totCount >= 5 && largeTrades.staggeredExecutionDetected ? 0.92 : 0.72) * freshnessQuality).toFixed(2));
-    p5Summary = `${largeTrades.largeBuyCount} BUY ($${Math.round(largeTrades.largeBuyNotionalUsd / 1000)}k) vs ${largeTrades.largeSellCount} SELL ($${Math.round(largeTrades.largeSellNotionalUsd / 1000)}k)`;
-    p5Audit = `Transaksi besar >=$${largeTrades.thresholdUsd.toLocaleString()} · Identitas pelaku tidak diketahui`;
-  }
-
-  let p6Score: number | null = null;
-  let p6Quality = 0;
-  let p6Summary = 'Order book L2 belum tersedia.';
-  let p6Audit = 'UNAVAILABLE';
-  if (orderBook.available) {
-    p6Score = clampScore(tanhNorm(orderBook.imbalancePct, 24));
-    p6Quality = Number((0.85 * freshnessQuality).toFixed(2));
-    p6Summary = `OBI ${orderBook.imbalancePct >= 0 ? '+' : ''}${orderBook.imbalancePct}% (${orderBook.absorptionSignal})`;
-    p6Audit = `${orderBook.source} · Likuiditas pasif (q=${p6Quality})`;
-  }
-
-  // Aggregate Cross-Session component score (ALWAYS available when session OHLC exists!)
-  const crossParts: { s: number; w: number; q: number }[] = [];
-  if (crossOhlcScore !== null) crossParts.push({ s: crossOhlcScore, w: absorptionScore !== null ? 0.25 : 0.65, q: 0.74 });
-  if (absorptionScore !== null) crossParts.push({ s: absorptionScore, w: 0.35, q: absorptionQ });
-  if (flowProgressionScore !== null) crossParts.push({ s: flowProgressionScore, w: 0.2, q: 0.9 });
-  if (nyValidationScore !== null) crossParts.push({ s: nyValidationScore, w: 0.28, q: 0.92 });
-  if (p7Score !== null) crossParts.push({ s: p7Score, w: 0.12, q: p7Quality });
-  if (assignDomToCrossSession && p5Score !== null) crossParts.push({ s: p5Score, w: 0.1, q: p5Quality });
-  if (assignDomToCrossSession && p6Score !== null) crossParts.push({ s: p6Score, w: 0.08, q: p6Quality });
-
-  let crossScore: number | null = null;
-  let crossQ = 0;
-  if (crossParts.length > 0) {
-    const wSum = crossParts.reduce((a, b) => a + b.w, 0) || 1;
-    crossScore = clampScore(crossParts.reduce((a, b) => a + (b.w / wSum) * b.s, 0));
-    // Give higher quality when real executed flow / DOM / derivatives are present alongside OHLC
-    const l2Bonus =
-      (absorptionScore !== null ? 0.12 : 0) +
-      (flowProgressionScore !== null ? 0.05 : 0) +
-      (p7Score !== null ? 0.05 : 0);
-    const baseCrossQ = crossParts.reduce((a, b) => a + (b.w / wSum) * b.q, 0);
-    crossQ = Number((Math.min(0.98, baseCrossQ + l2Bonus) * freshnessQuality).toFixed(2));
-  }
+  const {
+    score: crossScore,
+    q: crossQ,
+    absorptionScore,
+    absorptionQ,
+    flowProgressionScore,
+    p5Score,
+    p5Quality,
+    p5Summary,
+    p5Audit,
+    p6Score,
+    p6Quality,
+    p6Summary,
+    p6Audit,
+    p7Score,
+    p7Quality,
+    p7Summary,
+    p7Audit,
+    assignDomToCrossSession,
+    priceResponseSummary,
+  } = scoreCrossSessionResponse({
+    instrument,
+    asiaPacific,
+    london,
+    londonBars,
+    newYork,
+    nyBars,
+    dailyReturnPct,
+    rangePositionPct,
+    atrPct,
+    availableBuckets,
+    avgDeltaRatio,
+    avgPriceChg,
+    orderBook,
+    largeTrades,
+    openInterest,
+    fundingRate,
+    longShortRatio,
+    liquidations,
+    freshnessQuality,
+  });
 
   // =========================================================================
   // HIERARCHICAL LAYER 3: Composite Score S_Daily = SUM(w_i*q_i*s_i)/SUM(w_i*q_i)
@@ -2080,11 +2691,20 @@ function evaluateSessionBasedLive(
   // Reserve INSUFFICIENT_DATA ONLY for genuinely missing core market data / stale feeds
   const minRequiredCoverage = nowSec < dayContext.londonOpenSec ? 35 : 55;
   const dataCoverageStatus: DataCoverageStatus =
-    !mandatoryRealizedPresent || isFeedStale || (londonAssessmentReady && dataCoveragePct < minRequiredCoverage)
+    !mandatoryRealizedPresent || isFeedStale || (londonAssessmentGateBase && dataCoveragePct < minRequiredCoverage)
       ? 'INSUFFICIENT_DATA'
       : dataCoveragePct >= 82
       ? 'ANALYSIS_ELIGIBLE'
       : 'ANALYSIS_WITH_WARNING';
+
+  const londonAssessmentReady =
+    londonAssessmentGateBase &&
+    londonScore !== null &&
+    londonQ > 0 &&
+    dataCoverageStatus !== 'INSUFFICIENT_DATA';
+  if (londonAssessmentGateBase && !londonAssessmentReady) {
+    londonAssessmentReason = `Ambang waktu London terpenuhi, namun bukti/cakupan data belum mencukupi (Coverage ${dataCoveragePct}%).`;
+  }
 
   // Conflict Ratio across available session components
   let bullPower = 0;
@@ -2765,7 +3385,9 @@ export function reconcileTrade1DWithSession(
     probabilityNote = `Tervalidasi empiris (${sampleCount} hari · Akurasi ${empiricalWinRate}% · Brier ${brier!.toFixed(3)}).`;
   }
 
-  // Hydrate Firestore Pre-London/London Snapshot if present
+  // =========================================================================
+  // IMMUTABLE SNAPSHOT LOGIC FOR HISTORICAL STATE PRESERVATION
+  // =========================================================================
   const lockedSnap =
     options.lockedRecord &&
     options.lockedRecord.tradingDate === tradingDate &&
@@ -2778,38 +3400,80 @@ export function reconcileTrade1DWithSession(
     session = null;
   }
 
-  if (
-    lockedSnap &&
-    (!session || session.initialDirection !== lockedSnap.direction)
-  ) {
-    const lockedCls: Trade1DDirectionClassification = lockedSnap.direction;
-    session = {
-      instrument: payload.instrument,
-      tradingDate,
-      sessionBoundary,
-      initialDirection: lockedSnap.direction,
-      initialStrengthClass: session?.initialStrengthClass ?? lockedCls,
-      initialClassification: session?.initialClassification ?? lockedCls,
-      initialCompositeScore: session?.initialCompositeScore ?? live.compositeScore,
-      initialConclusion: `Initial Direction terkunci pada ${lockedSnap.lockedAtIso.slice(11, 16)} UTC.`,
-      initialStrength: session?.initialStrength ?? live.directionStrength,
-      initialDataCoveragePct: session?.initialDataCoveragePct ?? live.dataCoveragePct,
-      initialAnchorPrice: lockedSnap.anchorPrice,
-      initialInvalidationLevel: lockedSnap.invalidationLevel,
-      initialRangeLow: lockedSnap.rangeLow,
-      initialRangeHigh: lockedSnap.rangeHigh,
-      initialEvidence: session?.initialEvidence ?? live.dominantEvidence,
-      initialTimestampIso: lockedSnap.lockedAtIso,
-      lockType: 'LONDON_ASSESSMENT',
-      activeDirection: session?.activeDirection ?? lockedSnap.direction,
-      activeStrengthClass: session?.activeStrengthClass ?? lockedCls,
-      activeClassification: session?.activeClassification ?? lockedCls,
-      activeInvalidationLevel: session?.activeInvalidationLevel ?? lockedSnap.invalidationLevel,
-      activeRangeLow: session?.activeRangeLow ?? lockedSnap.rangeLow,
-      activeRangeHigh: session?.activeRangeHigh ?? lockedSnap.rangeHigh,
-      revisions: session?.revisions ?? [],
-      lastUpdatedIso: new Date(nowMs).toISOString(),
-    };
+  // 1. Check write-once immutable archive first
+  let immutableSnapshot = loadImmutableHistoricalSnapshot(payload.instrument, tradingDate);
+
+  // 2. Materialize write-once immutable snapshot if hydrating from Firestore lockedRecord or prior locked sessionState
+  if (!immutableSnapshot && lockedSnap && lockedSnap.direction !== 'INSUFFICIENT_DATA') {
+    const lockedCls: Trade1DDirectionClassification =
+      session?.initialStrengthClass ?? lockedSnap.direction;
+    immutableSnapshot = saveImmutableHistoricalSnapshot(
+      createImmutableDailySnapshot({
+        instrument: payload.instrument,
+        tradingDate,
+        sessionBoundary,
+        boundaryMode: live.dayContext.boundaryMode,
+        boundaryTimezone: live.dayContext.boundaryTimezone,
+        tradingDayBoundaryRule: live.dayContext.tradingDayBoundaryRule,
+        lockedAtIso: lockedSnap.lockedAtIso,
+        direction: lockedSnap.direction,
+        strengthClass: lockedCls,
+        compositeScore: session?.initialCompositeScore ?? live.compositeScore,
+        directionStrength: session?.initialStrength ?? live.directionStrength,
+        dataCoveragePct: lockedSnap.dataCompletenessPct ?? session?.initialDataCoveragePct ?? live.dataCoveragePct,
+        anchorPrice: lockedSnap.anchorPrice,
+        invalidationLevel: lockedSnap.invalidationLevel,
+        rangeLow: lockedSnap.rangeLow,
+        rangeHigh: lockedSnap.rangeHigh,
+        londonAssessmentDelayMinutes: live.londonAssessmentDelayMinutes,
+        londonBarCountAtLock: live.sessions.london.barCount,
+        londonBreakoutState: live.sessions.london.breakoutState,
+        sessionScores: {
+          asiaPacific: live.sessionComponents.find((c) => c.id === 'ASIA_PACIFIC')?.score ?? null,
+          london: live.sessionComponents.find((c) => c.id === 'LONDON')?.score ?? null,
+          historicalExternal:
+            live.sessionComponents.find((c) => c.id === 'HISTORICAL_EXTERNAL')?.score ?? null,
+          crossSession: live.sessionComponents.find((c) => c.id === 'CROSS_SESSION')?.score ?? null,
+        },
+        dominantEvidence: session?.initialEvidence ?? live.dominantEvidence,
+        conclusion:
+          session?.initialConclusion ??
+          `Initial Direction terkunci pada ${lockedSnap.lockedAtIso.slice(11, 16)} UTC.`,
+      })
+    );
+  } else if (!immutableSnapshot && session && session.initialDirection !== 'INSUFFICIENT_DATA') {
+    immutableSnapshot = saveImmutableHistoricalSnapshot(
+      createImmutableDailySnapshot({
+        instrument: payload.instrument,
+        tradingDate,
+        sessionBoundary,
+        boundaryMode: live.dayContext.boundaryMode,
+        boundaryTimezone: live.dayContext.boundaryTimezone,
+        tradingDayBoundaryRule: live.dayContext.tradingDayBoundaryRule,
+        lockedAtIso: session.initialTimestampIso,
+        direction: session.initialDirection,
+        strengthClass: session.initialStrengthClass,
+        compositeScore: session.initialCompositeScore,
+        directionStrength: session.initialStrength,
+        dataCoveragePct: session.initialDataCoveragePct,
+        anchorPrice: session.initialAnchorPrice,
+        invalidationLevel: session.initialInvalidationLevel,
+        rangeLow: session.initialRangeLow,
+        rangeHigh: session.initialRangeHigh,
+        londonAssessmentDelayMinutes: live.londonAssessmentDelayMinutes,
+        londonBarCountAtLock: live.sessions.london.barCount,
+        londonBreakoutState: live.sessions.london.breakoutState,
+        sessionScores: {
+          asiaPacific: live.sessionComponents.find((c) => c.id === 'ASIA_PACIFIC')?.score ?? null,
+          london: live.sessionComponents.find((c) => c.id === 'LONDON')?.score ?? null,
+          historicalExternal:
+            live.sessionComponents.find((c) => c.id === 'HISTORICAL_EXTERNAL')?.score ?? null,
+          crossSession: live.sessionComponents.find((c) => c.id === 'CROSS_SESSION')?.score ?? null,
+        },
+        dominantEvidence: session.initialEvidence,
+        conclusion: session.initialConclusion,
+      })
+    );
   }
 
   const liveLevels = computeLevelsForDirection(
@@ -2821,10 +3485,10 @@ export function reconcileTrade1DWithSession(
   );
 
   let newRevision: DailyDirectionRevision | null = null;
-  let nextSessionState: DailyDirectionSessionState | null = session;
+  let nextSessionState: Readonly<DailyDirectionSessionState> | null = null;
 
-  // ONLY lock Initial Daily Direction once London minimum evidence threshold is met!
-  if (!session || session.initialDirection === 'INSUFFICIENT_DATA') {
+  if (!immutableSnapshot) {
+    // ONLY lock Initial Daily Direction once minimum London evidence threshold is met!
     if (live.londonAssessmentReady && live.liveDirection !== 'INSUFFICIENT_DATA') {
       const initConclusion = buildAiConclusion({
         instrument: payload.instrument,
@@ -2833,36 +3497,105 @@ export function reconcileTrade1DWithSession(
         isRevised: false,
         live,
       });
-      nextSessionState = {
+      const lockedAtIso = new Date(nowMs).toISOString();
+      immutableSnapshot = saveImmutableHistoricalSnapshot(
+        createImmutableDailySnapshot({
+          instrument: payload.instrument,
+          tradingDate,
+          sessionBoundary,
+          boundaryMode: live.dayContext.boundaryMode,
+          boundaryTimezone: live.dayContext.boundaryTimezone,
+          tradingDayBoundaryRule: live.dayContext.tradingDayBoundaryRule,
+          lockedAtIso,
+          direction: live.liveDirection,
+          strengthClass: live.liveStrengthClass,
+          compositeScore: live.compositeScore,
+          directionStrength: live.directionStrength,
+          dataCoveragePct: live.dataCoveragePct,
+          anchorPrice: payload.spotPrice,
+          invalidationLevel: liveLevels.invalidationLevel,
+          rangeLow: liveLevels.rangeLow,
+          rangeHigh: liveLevels.rangeHigh,
+          londonAssessmentDelayMinutes: live.londonAssessmentDelayMinutes,
+          londonBarCountAtLock: live.sessions.london.barCount,
+          londonBreakoutState: live.sessions.london.breakoutState,
+          sessionScores: {
+            asiaPacific: live.sessionComponents.find((c) => c.id === 'ASIA_PACIFIC')?.score ?? null,
+            london: live.sessionComponents.find((c) => c.id === 'LONDON')?.score ?? null,
+            historicalExternal:
+              live.sessionComponents.find((c) => c.id === 'HISTORICAL_EXTERNAL')?.score ?? null,
+            crossSession: live.sessionComponents.find((c) => c.id === 'CROSS_SESSION')?.score ?? null,
+          },
+          dominantEvidence: live.dominantEvidence,
+          conclusion: initConclusion,
+        })
+      );
+
+      nextSessionState = freezeSessionState({
         instrument: payload.instrument,
         tradingDate,
         sessionBoundary,
-        initialDirection: live.liveDirection,
-        initialStrengthClass: live.liveStrengthClass,
-        initialClassification: live.liveStrengthClass,
-        initialCompositeScore: live.compositeScore,
-        initialConclusion: initConclusion,
-        initialStrength: live.directionStrength,
-        initialDataCoveragePct: live.dataCoveragePct,
-        initialAnchorPrice: payload.spotPrice,
-        initialInvalidationLevel: liveLevels.invalidationLevel,
-        initialRangeLow: liveLevels.rangeLow,
-        initialRangeHigh: liveLevels.rangeHigh,
-        initialEvidence: live.dominantEvidence,
-        initialTimestampIso: new Date(nowMs).toISOString(),
-        lockType: 'LONDON_ASSESSMENT',
-        activeDirection: live.liveDirection,
-        activeStrengthClass: live.liveStrengthClass,
-        activeClassification: live.liveStrengthClass,
-        activeInvalidationLevel: liveLevels.invalidationLevel,
-        activeRangeLow: liveLevels.rangeLow,
-        activeRangeHigh: liveLevels.rangeHigh,
+        initialDirection: immutableSnapshot.direction,
+        initialStrengthClass: immutableSnapshot.strengthClass,
+        initialClassification: immutableSnapshot.strengthClass,
+        initialCompositeScore: immutableSnapshot.compositeScore,
+        initialConclusion: immutableSnapshot.conclusion,
+        initialStrength: immutableSnapshot.directionStrength,
+        initialDataCoveragePct: immutableSnapshot.dataCoveragePct,
+        initialAnchorPrice: immutableSnapshot.anchorPrice,
+        initialInvalidationLevel: immutableSnapshot.invalidationLevel,
+        initialRangeLow: immutableSnapshot.rangeLow,
+        initialRangeHigh: immutableSnapshot.rangeHigh,
+        initialEvidence: [...immutableSnapshot.dominantEvidence],
+        initialTimestampIso: immutableSnapshot.lockedAtIso,
+        lockType: immutableSnapshot.lockType,
+        activeDirection: immutableSnapshot.direction,
+        activeStrengthClass: immutableSnapshot.strengthClass,
+        activeClassification: immutableSnapshot.strengthClass,
+        activeInvalidationLevel: immutableSnapshot.invalidationLevel,
+        activeRangeLow: immutableSnapshot.rangeLow,
+        activeRangeHigh: immutableSnapshot.rangeHigh,
         revisions: [],
-        lastUpdatedIso: new Date(nowMs).toISOString(),
-      };
+        lastUpdatedIso: lockedAtIso,
+      });
     }
   } else {
-    newRevision = evaluateStrictRevision({ session, live, payload, nowMs });
+    // Anchor strictly to the immutable historical snapshot for all initial* fields
+    const priorRevisions = session?.revisions ?? [];
+    const lastRev = priorRevisions[priorRevisions.length - 1];
+    const baselineSession: DailyDirectionSessionState = {
+      instrument: immutableSnapshot.instrument,
+      tradingDate: immutableSnapshot.tradingDate,
+      sessionBoundary: immutableSnapshot.sessionBoundary,
+      initialDirection: immutableSnapshot.direction,
+      initialStrengthClass: immutableSnapshot.strengthClass,
+      initialClassification: immutableSnapshot.strengthClass,
+      initialCompositeScore: immutableSnapshot.compositeScore,
+      initialConclusion: immutableSnapshot.conclusion,
+      initialStrength: immutableSnapshot.directionStrength,
+      initialDataCoveragePct: immutableSnapshot.dataCoveragePct,
+      initialAnchorPrice: immutableSnapshot.anchorPrice,
+      initialInvalidationLevel: immutableSnapshot.invalidationLevel,
+      initialRangeLow: immutableSnapshot.rangeLow,
+      initialRangeHigh: immutableSnapshot.rangeHigh,
+      initialEvidence: [...immutableSnapshot.dominantEvidence],
+      initialTimestampIso: immutableSnapshot.lockedAtIso,
+      lockType: immutableSnapshot.lockType,
+      activeDirection: lastRev ? lastRev.newDirection : session?.activeDirection ?? immutableSnapshot.direction,
+      activeStrengthClass: lastRev
+        ? lastRev.newDirection
+        : session?.activeStrengthClass ?? immutableSnapshot.strengthClass,
+      activeClassification: lastRev
+        ? lastRev.newDirection
+        : session?.activeClassification ?? immutableSnapshot.strengthClass,
+      activeInvalidationLevel: session?.activeInvalidationLevel ?? immutableSnapshot.invalidationLevel,
+      activeRangeLow: session?.activeRangeLow ?? immutableSnapshot.rangeLow,
+      activeRangeHigh: session?.activeRangeHigh ?? immutableSnapshot.rangeHigh,
+      revisions: [...priorRevisions],
+      lastUpdatedIso: session?.lastUpdatedIso ?? immutableSnapshot.lockedAtIso,
+    };
+
+    newRevision = evaluateStrictRevision({ session: baselineSession, live, payload, nowMs });
     if (newRevision) {
       const revLevels = computeLevelsForDirection(
         newRevision.newDirection,
@@ -2872,22 +3605,22 @@ export function reconcileTrade1DWithSession(
         dec
       );
       const revCls: Trade1DDirectionClassification = newRevision.newDirection;
-      nextSessionState = {
-        ...session,
+      nextSessionState = freezeSessionState({
+        ...baselineSession,
         activeDirection: newRevision.newDirection,
         activeStrengthClass: revCls,
         activeClassification: revCls,
         activeInvalidationLevel: revLevels.invalidationLevel,
         activeRangeLow: revLevels.rangeLow,
         activeRangeHigh: revLevels.rangeHigh,
-        revisions: [...session.revisions, newRevision],
+        revisions: [...baselineSession.revisions, newRevision],
         lastUpdatedIso: newRevision.timestampIso,
-      };
+      });
     } else {
-      nextSessionState = {
-        ...session,
+      nextSessionState = freezeSessionState({
+        ...baselineSession,
         lastUpdatedIso: new Date(nowMs).toISOString(),
-      };
+      });
     }
   }
 

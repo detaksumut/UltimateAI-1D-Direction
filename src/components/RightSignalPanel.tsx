@@ -114,14 +114,39 @@ export const RightSignalPanel: React.FC<Props> = ({
         <span className="font-mono">2 Sinyal · MTF Intelligence</span>
       </div>
 
-      {/* 1. SMC SIGNAL (Preserved & Independent) */}
-      <section className="bg-[#0B111C] border border-[#1B2538] rounded-md p-3.5">
-        <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[#162032]">
+      {/* 1. SMC SIGNAL (Session-Based Smart Money Intelligence — Decoupled from Daily Direction) */}
+      <section className="bg-[#0B111C] border border-[#1B2538] rounded-md p-3.5 space-y-2.5">
+        <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-[#162032]">
           <div>
-            <div className="text-[11px] font-mono text-slate-400">1. SMC SIGNAL</div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-[11px] font-mono text-slate-400">1. SMC SIGNAL</span>
+              {smc.trendAlignment && (
+                <span
+                  className={`px-1.5 py-0.5 text-[10px] font-mono rounded border ${
+                    smc.trendAlignment === 'COUNTERTREND'
+                      ? 'border-amber-500/45 bg-amber-950/35 text-amber-300'
+                      : smc.trendAlignment === 'WITH-TREND'
+                      ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300'
+                      : 'border-slate-600/50 bg-slate-900/60 text-slate-300'
+                  }`}
+                >
+                  {smc.trendAlignment}
+                </span>
+              )}
+              {smc.setupStage && (
+                <span className="px-1.5 py-0.5 text-[10px] font-mono rounded border border-sky-500/40 bg-sky-950/30 text-sky-300">
+                  {smc.setupStage.replace(/_/g, ' ')}
+                </span>
+              )}
+            </div>
             <h3 className="text-sm font-semibold text-white mt-0.5">
-              SMC v2 · {instrument}
+              SMC Session Intelligence · {instrument}
             </h3>
+            {smc.setupType && smc.setupType !== 'NONE' && (
+              <div className="text-[10px] font-mono text-sky-300 mt-0.5">
+                {smc.setupType.replace(/_/g, ' ')}
+              </div>
+            )}
           </div>
           <span
             className={`px-2.5 py-1 text-xs font-mono font-bold rounded border whitespace-nowrap shrink-0 ${smcColor}`}
@@ -130,15 +155,115 @@ export const RightSignalPanel: React.FC<Props> = ({
           </span>
         </div>
 
-        <p className="text-xs text-slate-300 mt-2.5 leading-relaxed">{smc.reason}</p>
+        <p className="text-xs text-slate-300 leading-relaxed">{smc.reason}</p>
 
-        <div className="mt-2.5 pt-2.5 border-t border-[#141E30] flex items-center justify-between text-[11px] font-mono">
-          <span className="text-slate-400">Status Data: {smc.dataFreshness}</span>
-          <span className="text-slate-400">TF: {smc.timeframe}</span>
+        {/* Actionable Entry / SL / TP Levels when Setup Confirmed or Entry Triggered */}
+        {(smc.entryZone || smc.entry !== null) && (
+          <div className="bg-[#080D16] border border-[#162032] rounded p-2 grid grid-cols-2 gap-1.5 text-[11px] font-mono tabular-nums">
+            <div className="col-span-2 flex items-center justify-between border-b border-[#141E30] pb-1">
+              <span className="text-slate-400">
+                Entry Zone ({smc.entryZone?.source.replace(/_/g, ' ') ?? 'MARKET'})
+              </span>
+              <span className="text-sky-300 font-semibold">
+                {smc.entryZone
+                  ? `${smc.entryZone.low.toFixed(dec)} – ${smc.entryZone.high.toFixed(dec)}`
+                  : smc.entry?.toFixed(dec) ?? '—'}
+              </span>
+            </div>
+            <div>
+              <span className="text-[10px] text-slate-400 block">Invalidasi / SL</span>
+              <span className="text-rose-300 font-semibold">
+                {smc.stopLoss !== null ? smc.stopLoss.toFixed(dec) : '—'}
+              </span>
+            </div>
+            <div>
+              <span className="text-[10px] text-slate-400 block">Risk / Reward</span>
+              <span className="text-emerald-300 font-semibold">{smc.riskReward ?? '—'}</span>
+            </div>
+            <div>
+              <span className="text-[10px] text-slate-400 block">Target 1</span>
+              <span className="text-emerald-400 font-semibold">
+                {smc.takeProfit1 !== null ? smc.takeProfit1.toFixed(dec) : '—'}
+              </span>
+            </div>
+            <div>
+              <span className="text-[10px] text-slate-400 block">Target 2</span>
+              <span className="text-emerald-400 font-semibold">
+                {smc.takeProfit2 !== null ? smc.takeProfit2.toFixed(dec) : '—'}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Session, Liquidity, Market Structure & Order Flow Evidence */}
+        <div className="bg-[#080D16] border border-[#162032] rounded p-2 space-y-1.5 text-[11px]">
+          {smc.sessionContext && (
+            <div className="flex items-start justify-between gap-2">
+              <span className="font-mono text-[10px] text-slate-400 shrink-0">Sesi</span>
+              <span className="text-slate-200 text-right leading-snug">
+                {smc.sessionContext.activeSession.replace(/_/g, ' ')} ·{' '}
+                {smc.sessionContext.londonVsAsiaBehaviour.replace(/_/g, ' ')}
+              </span>
+            </div>
+          )}
+          {smc.liquidityEvent && (
+            <div className="flex items-start justify-between gap-2 border-t border-[#141E30] pt-1">
+              <span className="font-mono text-[10px] text-slate-400 shrink-0">Likuiditas</span>
+              <span
+                className={`text-right leading-snug ${
+                  smc.liquidityEvent.confirmed ? 'text-amber-300 font-medium' : 'text-slate-400'
+                }`}
+              >
+                {smc.liquidityEvent.confirmed
+                  ? `${smc.liquidityEvent.levelType} ${smc.liquidityEvent.eventType.replace(/_/g, ' ')}`
+                  : smc.liquidityEvent.detected
+                  ? `${smc.liquidityEvent.levelType} (Belum Konfirm)`
+                  : 'Belum ada sweep valid'}
+              </span>
+            </div>
+          )}
+          {smc.marketStructure && (
+            <div className="flex items-start justify-between gap-2 border-t border-[#141E30] pt-1">
+              <span className="font-mono text-[10px] text-slate-400 shrink-0">Struktur</span>
+              <span className="text-slate-200 text-right leading-snug">
+                {smc.marketStructure.ltfStructure.replace(/_/g, ' ')}
+                {smc.marketStructure.displacementDetected
+                  ? ` · Disp ${smc.marketStructure.displacementMagnitudeAtr}x ATR`
+                  : ''}
+              </span>
+            </div>
+          )}
+          {smc.orderFlowEvidence && (
+            <div className="flex items-start justify-between gap-2 border-t border-[#141E30] pt-1">
+              <span className="font-mono text-[10px] text-slate-400 shrink-0">Order Flow</span>
+              <span className="text-slate-300 text-right leading-snug">
+                {smc.orderFlowEvidence.observedData.executedFlowAvailable
+                  ? `${smc.orderFlowEvidence.derivedMetrics.priceResponseState.replace(/_/g, ' ')} (Δ ${
+                      smc.orderFlowEvidence.observedData.deltaRatioPct ?? 0
+                    }%)`
+                  : smc.orderFlowEvidence.derivedMetrics.absorptionDetected
+                  ? `Effort/Result: ${smc.orderFlowEvidence.derivedMetrics.priceResponseState.replace(/_/g, ' ')}`
+                  : 'Hanya OHLCV (L2/T&S N/A)'}
+              </span>
+            </div>
+          )}
         </div>
-        <div className="mt-1.5 text-[11px] text-emerald-400/90 font-medium">
-          {smc.gateStatus}
+
+        <div className="pt-1 border-t border-[#141E30] flex items-center justify-between text-[10px] font-mono text-slate-400">
+          <span>
+            Quality: {smc.dataQuality?.status ?? smc.dataFreshness} ({smc.dataQuality?.scorePct ?? 50}%)
+          </span>
+          <span>
+            {smc.confidence !== null ? `Conf ${smc.confidence}/100` : 'Conf N/A'} · TF {smc.timeframe}
+          </span>
         </div>
+        {smc.evidenceTimestampIso && (
+          <div className="text-[10px] font-mono text-slate-500">
+            Evidence: {smc.evidenceTimestampIso.slice(0, 19).replace('T', ' ')} UTC ·{' '}
+            {smc.confidenceDisclaimer ?? 'Bukan probabilitas profit terkalibrasi.'}
+          </div>
+        )}
+        <div className="text-[11px] text-emerald-400/90 font-medium">{smc.gateStatus}</div>
       </section>
 
       {/* 2. TRADE 1D SIGNAL (Signal-First Decision Card — Deep Breakdown in Bottom Tab) */}

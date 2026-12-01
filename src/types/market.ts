@@ -103,20 +103,222 @@ export interface MarketDirectionSummary {
   rows: MtfScanRow[];
 }
 
+export type SmcSetupStage =
+  | 'NO_SETUP'
+  | 'SETUP_DETECTED'
+  | 'SETUP_CONFIRMED'
+  | 'ENTRY_TRIGGERED'
+  | 'SETUP_INVALIDATED';
+
+export type SmcSetupType =
+  | 'LONDON_SWEEP_ASIA_HIGH_REVERSAL'
+  | 'LONDON_SWEEP_ASIA_LOW_REVERSAL'
+  | 'LONDON_CONTINUATION_OF_ASIA'
+  | 'NY_REVERSAL_OF_LONDON'
+  | 'NY_CONTINUATION_OF_LONDON'
+  | 'PDH_PDL_LIQUIDITY_SWEEP'
+  | 'EQUAL_HIGHS_LOWS_SWEEP'
+  | 'ABSORPTION_REVERSAL'
+  | 'STRUCTURAL_OB_FVG_RETRACEMENT'
+  | 'NONE';
+
+export type SmcTrendAlignmentLabel = 'WITH-TREND' | 'COUNTERTREND' | 'INDEPENDENT';
+
+export type SmcLiquidityLevelType =
+  | 'ASIA_HIGH'
+  | 'ASIA_LOW'
+  | 'LONDON_HIGH'
+  | 'LONDON_LOW'
+  | 'PDH'
+  | 'PDL'
+  | 'EQH'
+  | 'EQL'
+  | 'BSL'
+  | 'SSL';
+
+export interface SmcLiquidityEvent {
+  detected: boolean;
+  eventType:
+    | 'LIQUIDITY_SWEEP'
+    | 'FAILED_BREAKOUT'
+    | 'RECLAIM'
+    | 'LIQUIDITY_ABSORPTION'
+    | 'UNCONFIRMED_PENETRATION'
+    | 'NONE';
+  side: 'BUY_SIDE_LIQUIDITY' | 'SELL_SIDE_LIQUIDITY' | 'NONE';
+  levelType: SmcLiquidityLevelType | 'NONE';
+  levelPrice: number | null;
+  sweepExtremePrice: number | null;
+  confirmed: boolean;
+  confirmationEvidence: string[];
+  summary: string;
+  detectedAtIso: string | null;
+}
+
+export interface SmcFairValueGap {
+  id: string;
+  direction: 'BULLISH' | 'BEARISH';
+  top: number;
+  bottom: number;
+  midpoint: number;
+  createdAtSec: number;
+  mitigated: boolean;
+  valid: boolean;
+}
+
+export interface SmcOrderBlock {
+  id: string;
+  direction: 'BULLISH' | 'BEARISH';
+  top: number;
+  bottom: number;
+  originTimeSec: number;
+  status: 'FRESH' | 'MITIGATED' | 'INVALIDATED';
+  hasDisplacement: boolean;
+}
+
+export interface SmcMarketStructureInfo {
+  htfTrend: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
+  ltfStructure:
+    | 'BULLISH_BOS'
+    | 'BEARISH_BOS'
+    | 'BULLISH_CHOCH'
+    | 'BEARISH_CHOCH'
+    | 'BULLISH_MSS'
+    | 'BEARISH_MSS'
+    | 'RANGING';
+  displacementDetected: boolean;
+  displacementDirection: 'BULLISH' | 'BEARISH' | 'NONE';
+  displacementMagnitudeAtr: number;
+  activeFvg: SmcFairValueGap | null;
+  activeOrderBlock: SmcOrderBlock | null;
+  lastClosedCandleTimeIso: string | null;
+  swingHigh: number | null;
+  swingLow: number | null;
+  summary: string;
+}
+
+export interface SmcSessionHandoverContext {
+  tradingDate: string;
+  timezoneBoundary: string;
+  dstActiveNote: string;
+  activeSession:
+    | 'ASIA_PACIFIC'
+    | 'LONDON'
+    | 'LONDON_NY_OVERLAP'
+    | 'NEW_YORK'
+    | 'TRANSITION';
+  nyPrevCloseReference: number | null;
+  asiaHigh: number | null;
+  asiaLow: number | null;
+  asiaRangePct: number | null;
+  asiaDominantSide: 'BUY' | 'SELL' | 'BALANCED' | 'PRICE_ONLY';
+  londonHigh: number | null;
+  londonLow: number | null;
+  londonVsAsiaBehaviour:
+    | 'CONTINUED_ASIA'
+    | 'REJECTED_ASIA_HIGH'
+    | 'REJECTED_ASIA_LOW'
+    | 'INSIDE_RANGE'
+    | 'PENDING';
+  nyVsLondonBehaviour:
+    | 'CONTINUED_LONDON'
+    | 'REVERSED_LONDON'
+    | 'INSIDE_RANGE'
+    | 'PENDING';
+  usNewsImpact: {
+    active: boolean;
+    summary: string;
+  };
+  overlapVolumeAudit: {
+    zeroDoubleCountVerified: boolean;
+    asiaBars: number;
+    londonBars: number;
+    nyBars: number;
+  };
+  summary: string;
+}
+
+export interface SmcOrderFlowEvidence {
+  observedData: {
+    executedFlowAvailable: boolean;
+    buyVolume: number | null;
+    sellVolume: number | null;
+    netDelta: number | null;
+    deltaRatioPct: number | null;
+    cvdTrend: 'RISING' | 'FALLING' | 'FLAT' | 'UNAVAILABLE';
+    orderBookAvailable: boolean;
+    orderBookImbalancePct: number | null;
+    largeTradesAvailable: boolean;
+    netLargeDeltaUsd: number | null;
+    openInterestAvailable: boolean;
+    openInterestTrend: 'INCREASING' | 'DECREASING' | 'FLAT' | 'UNAVAILABLE';
+    fundingAvailable: boolean;
+    liquidityWithdrawalDetected: boolean | null;
+    dataAvailabilityNote: string;
+  };
+  derivedMetrics: {
+    effortVsResultRatio: number | null;
+    priceResponseState: string;
+    volumeSpikeMultiple: number | null;
+    deltaPriceDivergence: boolean;
+    absorptionDetected: boolean;
+    profitTakingLikelihood: 'LOW' | 'MODERATE' | 'HIGH' | 'UNAVAILABLE';
+    dominantAggressor:
+      | 'AGGRESSIVE_BUYER'
+      | 'AGGRESSIVE_SELLER'
+      | 'BALANCED'
+      | 'UNAVAILABLE';
+  };
+  modelInterpretation: {
+    conflictLevel: 'NONE' | 'MODERATE' | 'HIGH' | 'UNAVAILABLE';
+    institutionalConflictSummary: string;
+    nonClaimDisclaimer: string;
+  };
+}
+
+export interface SmcDataQuality {
+  status: 'COMPLETE' | 'PARTIAL_OHLCV_ONLY' | 'STALE_OR_CLOSED' | 'INSUFFICIENT';
+  scorePct: number;
+  orderFlowAvailable: boolean;
+  orderBookAvailable: boolean;
+  closedCandleEnforced: boolean;
+  missingFeeds: string[];
+}
+
 export interface SmcSignalResult {
   instrument: Instrument;
   timeframe: Timeframe;
   signal: 'BUY' | 'SELL' | 'WAIT';
+  plannedDirection?: 'BUY' | 'SELL' | 'NONE';
+  setupType?: SmcSetupType;
+  setupStage?: SmcSetupStage;
+  trendAlignment?: SmcTrendAlignmentLabel;
+  dailyDirectionContext?: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'INSUFFICIENT_DATA' | null;
   headline: string;
   reason: string;
   gateStatus: string;
   dataFreshness: 'FRESH' | 'DELAYED' | 'STALE' | 'MARKET_CLOSED';
   entry: number | null;
+  entryZone?: {
+    low: number;
+    high: number;
+    midpoint: number;
+    source: 'ORDER_BLOCK' | 'FVG' | 'OB_FVG_CONFLUENCE' | 'SWING_RECLAIM';
+  } | null;
   stopLoss: number | null;
   takeProfit1: number | null;
   takeProfit2: number | null;
   riskReward: string | null;
   confidence: number | null;
+  confidenceReasons?: string[];
+  confidenceDisclaimer?: string;
+  sessionContext?: SmcSessionHandoverContext;
+  liquidityEvent?: SmcLiquidityEvent;
+  marketStructure?: SmcMarketStructureInfo;
+  orderFlowEvidence?: SmcOrderFlowEvidence;
+  dataQuality?: SmcDataQuality;
+  evidenceTimestampIso?: string | null;
+  historicalSignalLocked?: boolean;
   r1Level: number;
   s1Level: number;
   liveBid: number;

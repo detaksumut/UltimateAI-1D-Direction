@@ -215,6 +215,53 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
 
             <p className="text-xs text-slate-300 leading-relaxed">{smc.summaryText}</p>
 
+            {(smc.sessionContext || smc.liquidityEvent || smc.orderFlowEvidence) && (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[11px]">
+                {smc.sessionContext && (
+                  <div className="bg-[#080D16] border border-[#162032] rounded p-2.5 space-y-1">
+                    <div className="font-mono text-[10px] text-sky-400 font-semibold">
+                      SESSION HANDOVER ({smc.sessionContext.dstActiveNote.split('·')[0].trim()})
+                    </div>
+                    <div className="text-slate-300 leading-snug">
+                      {smc.sessionContext.summary}
+                    </div>
+                    <div className="font-mono text-[10px] text-slate-500">
+                      Overlap Zero-Double-Count:{' '}
+                      {smc.sessionContext.overlapVolumeAudit.zeroDoubleCountVerified ? 'VERIFIED' : 'CHECK'}
+                    </div>
+                  </div>
+                )}
+
+                {smc.liquidityEvent && (
+                  <div className="bg-[#080D16] border border-[#162032] rounded p-2.5 space-y-1">
+                    <div className="font-mono text-[10px] text-amber-300 font-semibold">
+                      LIQUIDITY INTELLIGENCE ({smc.liquidityEvent.confirmed ? 'CONFIRMED' : 'MONITOR'})
+                    </div>
+                    <div className="text-slate-300 leading-snug">{smc.liquidityEvent.summary}</div>
+                    {smc.marketStructure && (
+                      <div className="font-mono text-[10px] text-slate-400">
+                        {smc.marketStructure.summary}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {smc.orderFlowEvidence && (
+                  <div className="bg-[#080D16] border border-[#162032] rounded p-2.5 space-y-1">
+                    <div className="font-mono text-[10px] text-emerald-400 font-semibold">
+                      EFFORT VS RESULT (3 LAYER)
+                    </div>
+                    <div className="text-slate-300 leading-snug">
+                      {smc.orderFlowEvidence.modelInterpretation.institutionalConflictSummary}
+                    </div>
+                    <div className="font-mono text-[10px] text-slate-500">
+                      {smc.orderFlowEvidence.observedData.dataAvailabilityNote}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1">
               {smc.mtfRows.map((row) => (
                 <div
