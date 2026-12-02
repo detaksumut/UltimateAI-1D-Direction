@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Maximize2, Minimize2, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import type {
   Candle,
@@ -7,6 +7,7 @@ import type {
   SmcSignalResult,
   Timeframe,
 } from '../types/market';
+import type { PaperPosition } from '../lib/paperTrading';
 
 interface Props {
   instrument: Instrument;
@@ -20,9 +21,13 @@ interface Props {
   changePct: number;
   feedHealth: FeedHealthStatus;
   lastMarketTimeIso: string;
+  paperPositions?: PaperPosition[];
 }
 
 const CHART_TIMEFRAMES: Timeframe[] = ['M1', 'M5', 'M15', 'M30', 'M45', 'H1', 'H2', 'H4', 'D1'];
+const MIN_VISIBLE_BARS = 15;
+const PRICE_SCALE_MIN = 0.3;
+const PRICE_SCALE_MAX = 6;
 
 export const CandlestickChart: React.FC<Props> = ({
   instrument,
@@ -36,13 +41,35 @@ export const CandlestickChart: React.FC<Props> = ({
   changePct,
   feedHealth,
   lastMarketTimeIso,
+  paperPositions = [],
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const dragStateRef = useRef<{ active: boolean; startX: number; startPan: number }>({
+  const dragStateRef = useRef<{
+    active: boolean;
+    mode: 'pan' | 'price-scale' | 'price-pan';
+    startX: number;
+    startY: number;
+    startPan: number;
+    startPriceScale: number;
+    startPricePan: number;
+  }>({
     active: false,
+    mode: 'pan',
     startX: 0,
+    startY: 0,
     startPan: 0,
+    startPriceScale: 1,
+    startPricePan: 0,
+  });
+  // Mirrors the view state synchronously so rapid wheel zoom events stay consistent.
+  const viewRef = useRef<{ visibleCount: number; panOffset: number }>({
+    visibleCount: 95,
+    panOffset: 0,
+  });
+  const priceViewRef = useRef<{ priceScale: number; pricePanFrac: number }>({
+    priceScale: 1,
+    pricePanFrac: 0,
   });
 
   const [chartMode, setChartMode] = useState<'candles' | 'line'>('candles');
@@ -53,13 +80,54 @@ export const CandlestickChart: React.FC<Props> = ({
   const [showMacd, setShowMacd] = useState(false);
   const [visibleCount, setVisibleCount] = useState(95);
   const [panOffset, setPanOffset] = useState(0);
+  const [priceScale, setPriceScale] = useState(1);
+  const [pricePanFrac, setPricePanFrac] = useState(0);
   const [expanded, setExpanded] = useState(false);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [containerWidth, setContainerWidth] = useState(900);
 
-  // Reset panOffset only when switching instrument or timeframe (NEVER on live ticks!)
+  // Commit a new zoom/pan view, clamping to the available candles and keeping the ref in sync.
+  const commitView = useCallback(
+    (nextCount: number, nextPan: number) => {
+      const total = candles.length;
+      const upper = total || 180;
+      const lower = Math.min(MIN_VISIBLE_BARS, upper);
+      const vc = Math.min(upper, Math.max(lower, Math.round(nextCount)));
+      const maxOlder = Math.max(0, total - vc);
+      const minFuture = -(vc - 1);
+      const p = Math.min(maxOlder, Math.max(minFuture, Math.round(nextPan)));
+      viewRef.current = { visibleCount: vc, panOffset: p };
+      setVisibleCount(vc);
+      setPanOffset(p);
+    },
+    [candles.length]
+  );
+
+  // Commit a new vertical price scale/pan, clamping and keeping the ref in sync.
+  const commitPrice = useCallback((nextScale: number, nextPan: number) => {
+    const s = Math.min(PRICE_SCALE_MAX, Math.max(PRICE_SCALE_MIN, nextScale));
+    const p = Math.min(2, Math.max(-2, nextPan));
+    priceViewRef.current = { priceScale: s, pricePanFrac: p };
+    setPriceScale(s);
+    setPricePanFrac(p);
+  }, []);
+
+  // Keep the synchronous mirror aligned with the React state after every render.
   useEffect(() => {
+    viewRef.current = { visibleCount, panOffset };
+  }, [visibleCount, panOffset]);
+
+  useEffect(() => {
+    priceViewRef.current = { priceScale, pricePanFrac };
+  }, [priceScale, pricePanFrac]);
+
+  // Reset pan/price view only when switching instrument or timeframe (NEVER on live ticks!)
+  useEffect(() => {
+    viewRef.current = { ...viewRef.current, panOffset: 0 };
+    priceViewRef.current = { priceScale: 1, pricePanFrac: 0 };
     setPanOffset(0);
+    setPriceScale(1);
+    setPricePanFrac(0);
     setHoverIdx(null);
   }, [instrument, timeframe]);
 
@@ -78,21 +146,88 @@ export const CandlestickChart: React.FC<Props> = ({
     return () => observer.disconnect();
   }, []);
 
-  const dec = instrument === 'XAUUSD' ? 2 : 1;
-  const maxPan = Math.max(0, candles.length - Math.min(visibleCount, candles.length));
-  const clampedPan = Math.min(panOffset, maxPan);
-  const activeSliceEnd = Math.max(0, candles.length - clampedPan);
-  const activeSliceStart = Math.max(0, activeSliceEnd - visibleCount);
-  const visibleCandles = candles.slice(activeSliceStart, activeSliceEnd);
+  // TradingView-style wheel zoom: continuous, cursor-anchored, and it does not scroll the page.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      const total = candles.length;
+      if (total === 0) return;
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const plotW = Math.max(200, rect.width - 74);
+      const rawX = e.clientX - rect.left;
 
-  const activeCandle =
-    hoverIdx !== null && visibleCandles[hoverIdx]
-      ? visibleCandles[hoverIdx]
-      : visibleCandles[visibleCandles.length - 1];
+      // Over the right price axis: vertical zoom (stretch/compress price) instead of time zoom.
+      if (rawX > plotW) {
+        const cur = priceViewRef.current;
+        const nextScale = Math.min(
+          PRICE_SCALE_MAX,
+          Math.max(PRICE_SCALE_MIN, cur.priceScale * Math.exp(e.deltaY * 0.0015))
+        );
+        if (nextScale !== cur.priceScale) {
+          priceViewRef.current = { priceScale: nextScale, pricePanFrac: cur.pricePanFrac };
+          setPriceScale(nextScale);
+        }
+        return;
+      }
+
+      const cursorX = Math.min(plotW, Math.max(0, rawX));
+      const frac = plotW > 0 ? cursorX / plotW : 0.5;
+
+      const { visibleCount: curCount, panOffset: curPanRaw } = viewRef.current;
+      const maxPanNow = Math.max(0, total - Math.min(curCount, total));
+      const curPan = Math.min(curPanRaw, maxPanNow);
+      const curEnd = total - curPan;
+      const curStart = Math.max(0, curEnd - curCount);
+      const cursorBar = curStart + frac * curCount;
+
+      const upper = total || 180;
+      const lower = Math.min(MIN_VISIBLE_BARS, upper);
+      const zoomFactor = Math.exp(e.deltaY * 0.0015);
+      const nextCount = Math.min(upper, Math.max(lower, Math.round(curCount * zoomFactor)));
+      if (nextCount === curCount) return;
+
+      let nextStart = cursorBar - frac * nextCount;
+      let nextEnd = nextStart + nextCount;
+      if (nextStart < 0) {
+        nextStart = 0;
+        nextEnd = nextCount;
+      }
+      if (nextEnd > total) {
+        nextEnd = total;
+        nextStart = total - nextCount;
+      }
+      const nextPan = Math.max(0, Math.min(total - nextCount, Math.round(total - nextEnd)));
+
+      viewRef.current = { visibleCount: nextCount, panOffset: nextPan };
+      setVisibleCount(nextCount);
+      setPanOffset(nextPan);
+    };
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, [candles.length]);
+
+  const dec = instrument === 'XAUUSD' ? 2 : 1;
+  const total = candles.length;
+  const vc = Math.max(1, Math.min(visibleCount, total || visibleCount));
+  const maxOlderPan = Math.max(0, total - vc);
+  const minFuturePan = -(vc - 1);
+  const clampedPan = Math.max(minFuturePan, Math.min(maxOlderPan, panOffset));
+  const windowEnd = total - clampedPan;
+  const windowStart = windowEnd - vc;
+
+  const slotCandle = (i: number): Candle | null => {
+    const idx = windowStart + i;
+    return idx >= 0 && idx < total ? candles[idx] : null;
+  };
+
+  const hoveredCandle = hoverIdx !== null ? slotCandle(hoverIdx) : null;
+  const activeCandle = hoveredCandle ?? candles[total - 1] ?? undefined;
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || visibleCandles.length === 0) return;
+    if (!canvas || total === 0) return;
 
     const dpr = window.devicePixelRatio || 1;
     const width = containerWidth;
@@ -124,9 +259,20 @@ export const CandlestickChart: React.FC<Props> = ({
     const mainH = Math.max(160, height - bottomAxisH - indicatorH - volH - 16);
     const topPad = 14;
 
-    // Price scale
-    let minP = Math.min(...visibleCandles.map((c) => c.low));
-    let maxP = Math.max(...visibleCandles.map((c) => c.high));
+    // Price scale (from candles that are actually inside the visible window)
+    let minP = Infinity;
+    let maxP = -Infinity;
+    for (let i = 0; i < vc; i++) {
+      const c = slotCandle(i);
+      if (!c) continue;
+      if (c.low < minP) minP = c.low;
+      if (c.high > maxP) maxP = c.high;
+    }
+    if (!isFinite(minP) || !isFinite(maxP)) {
+      const last = candles[total - 1];
+      minP = last ? last.low : 0;
+      maxP = last ? last.high : 1;
+    }
 
     if (showZones) {
       for (const z of smc.zones) {
@@ -140,11 +286,19 @@ export const CandlestickChart: React.FC<Props> = ({
     minP -= padP;
     maxP += padP;
 
+    // Apply user vertical zoom (stretch/compress) around the auto-range center, then vertical pan.
+    const autoCenter = (minP + maxP) / 2;
+    const autoHalf = Math.max(0.0001, (maxP - minP) / 2);
+    const scaledHalf = autoHalf * priceScale;
+    const panShift = pricePanFrac * scaledHalf * 2;
+    minP = autoCenter + panShift - scaledHalf;
+    maxP = autoCenter + panShift + scaledHalf;
+
     const yForPrice = (p: number) =>
       topPad + ((maxP - p) / Math.max(0.0001, maxP - minP)) * mainH;
 
-    const stepX = plotW / Math.max(1, visibleCandles.length);
-    const candleW = Math.max(2, Math.min(11, stepX * 0.66));
+    const stepX = plotW / Math.max(1, vc);
+    const candleW = Math.max(2, Math.min(22, stepX * 0.7));
     const xForIdx = (i: number) => i * stepX + stepX / 2;
 
     // Subtle gridlines
@@ -166,15 +320,17 @@ export const CandlestickChart: React.FC<Props> = ({
     }
 
     // Vertical time gridlines
-    const timeStep = Math.max(8, Math.floor(visibleCandles.length / 6));
-    for (let i = 0; i < visibleCandles.length; i += timeStep) {
+    const timeStep = Math.max(8, Math.floor(vc / 6));
+    for (let i = 0; i < vc; i += timeStep) {
+      const c = slotCandle(i);
+      if (!c) continue;
       const x = Math.round(xForIdx(i)) + 0.5;
       ctx.beginPath();
       ctx.moveTo(x, topPad);
       ctx.lineTo(x, height - bottomAxisH);
       ctx.stroke();
 
-      const dt = new Date(visibleCandles[i].time * 1000);
+      const dt = new Date(c.time * 1000);
       const lbl = `${String(dt.getUTCHours()).padStart(2, '0')}:${String(dt.getUTCMinutes()).padStart(2, '0')}`;
       ctx.fillStyle = '#64748B';
       ctx.textAlign = 'center';
@@ -188,9 +344,9 @@ export const CandlestickChart: React.FC<Props> = ({
         const yTop = yForPrice(z.top);
         const yBot = yForPrice(z.bottom);
         const boxH = Math.max(4, yBot - yTop);
-        const startVisibleIdx = Math.max(0, z.startIndex - activeSliceStart);
-        if (startVisibleIdx >= visibleCandles.length) continue;
-        const startX = xForIdx(startVisibleIdx);
+        const rawStart = z.startIndex - windowStart;
+        if (rawStart >= vc) continue;
+        const startX = rawStart <= 0 ? 0 : xForIdx(rawStart);
 
         const isFresh = z.status === 'FRESH';
         const fillAlpha = isFresh ? 0.12 : z.isRelevant ? 0.05 : 0.025;
@@ -234,7 +390,9 @@ export const CandlestickChart: React.FC<Props> = ({
 
     // Candles or Line
     if (chartMode === 'candles') {
-      visibleCandles.forEach((c, i) => {
+      for (let i = 0; i < vc; i++) {
+        const c = slotCandle(i);
+        if (!c) continue;
         const x = xForIdx(i);
         const isUp = c.close >= c.open;
         const color = isUp ? '#10B981' : '#EF4444';
@@ -252,34 +410,54 @@ export const CandlestickChart: React.FC<Props> = ({
         const bodyH = Math.max(1.5, Math.abs(yC - yO));
         ctx.fillStyle = color;
         ctx.fillRect(x - candleW / 2, bodyTop, candleW, bodyH);
-      });
+      }
     } else {
       ctx.strokeStyle = '#38BDF8';
       ctx.lineWidth = 1.8;
       ctx.beginPath();
-      visibleCandles.forEach((c, i) => {
+      let started = false;
+      for (let i = 0; i < vc; i++) {
+        const c = slotCandle(i);
+        if (!c) {
+          started = false;
+          continue;
+        }
         const x = xForIdx(i);
         const y = yForPrice(c.close);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
     }
 
     // EMAs 20 / 50 / 200
     if (showEma) {
       const drawEmaLine = (series: number[], color: string) => {
-        const slice = series.slice(activeSliceStart, activeSliceEnd);
-        if (slice.length === 0) return;
+        if (series.length === 0) return;
         ctx.strokeStyle = color;
         ctx.lineWidth = 1.4;
         ctx.beginPath();
-        slice.forEach((val, i) => {
+        let started = false;
+        for (let i = 0; i < vc; i++) {
+          const idx = windowStart + i;
+          const val = idx >= 0 && idx < series.length ? series[idx] : null;
+          if (val === null || !Number.isFinite(val)) {
+            started = false;
+            continue;
+          }
           const x = xForIdx(i);
           const y = yForPrice(val);
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
+          if (!started) {
+            ctx.moveTo(x, y);
+            started = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+        }
         ctx.stroke();
       };
       drawEmaLine(smc.ema20, '#38BDF8');
@@ -289,8 +467,8 @@ export const CandlestickChart: React.FC<Props> = ({
 
     // Confirmed Chart Structure Markers
     for (const m of smc.chartMarkers) {
-      const localIdx = m.index - activeSliceStart;
-      if (localIdx < 0 || localIdx >= visibleCandles.length) continue;
+      const localIdx = m.index - windowStart;
+      if (localIdx < 0 || localIdx >= vc) continue;
       const x = xForIdx(localIdx);
       const y = yForPrice(m.price);
       const isBull = m.type === 'BULL_BOS' || m.type === 'CHOCH_BULL';
@@ -328,17 +506,66 @@ export const CandlestickChart: React.FC<Props> = ({
     ctx.textAlign = 'left';
     ctx.fillText(smc.liveBid.toFixed(dec), plotW + 6, bidY + 4);
 
+    // Open paper-trade levels (entry / SL / TP N / TP E) — taken exactly from the SMC signal
+    const openPositions = paperPositions.filter((p) => p.status === 'OPEN');
+    if (openPositions.length > 0) {
+      ctx.font = '600 10px "JetBrains Mono", monospace';
+      for (const pos of openPositions) {
+        const levels: Array<{ price: number; color: string; label: string }> = [
+          { price: pos.entry, color: 'rgba(56, 189, 248, 0.85)', label: `${pos.direction} ENTRY` },
+          { price: pos.stopLoss, color: 'rgba(248, 113, 113, 0.85)', label: 'SL' },
+          ...(pos.takeProfitConservative !== null
+            ? [
+                {
+                  price: pos.takeProfitConservative,
+                  color: 'rgba(251, 191, 36, 0.85)',
+                  label: 'TP-K',
+                },
+              ]
+            : []),
+          { price: pos.takeProfit1, color: 'rgba(52, 211, 153, 0.7)', label: 'TP N' },
+          { price: pos.takeProfit2, color: 'rgba(52, 211, 153, 0.9)', label: 'TP E' },
+        ];
+        for (const lvl of levels) {
+          const y = yForPrice(lvl.price);
+          if (y < topPad - 2 || y > topPad + mainH + 2) continue;
+          ctx.strokeStyle = lvl.color;
+          ctx.lineWidth = 1;
+          ctx.setLineDash([6, 4]);
+          ctx.beginPath();
+          ctx.moveTo(0, y);
+          ctx.lineTo(plotW, y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          const label = `${lvl.label} ${lvl.price.toFixed(dec)}`;
+          const tw = ctx.measureText(label).width + 8;
+          ctx.fillStyle = 'rgba(9, 14, 23, 0.78)';
+          ctx.fillRect(4, y - 8, tw, 14);
+          ctx.fillStyle = lvl.color;
+          ctx.textAlign = 'left';
+          ctx.fillText(label, 8, y + 2);
+        }
+      }
+    }
+
     // Volume histogram
     let curSubTop = topPad + mainH + 8;
     if (showVol) {
-      const maxVol = Math.max(...visibleCandles.map((c) => c.volume)) || 1;
-      visibleCandles.forEach((c, i) => {
+      let maxVol = 1;
+      for (let i = 0; i < vc; i++) {
+        const c = slotCandle(i);
+        if (c && c.volume > maxVol) maxVol = c.volume;
+      }
+      for (let i = 0; i < vc; i++) {
+        const c = slotCandle(i);
+        if (!c) continue;
         const x = xForIdx(i);
         const h = (c.volume / maxVol) * (volH - 8);
         ctx.fillStyle =
           c.close >= c.open ? 'rgba(16, 185, 129, 0.55)' : 'rgba(239, 68, 68, 0.55)';
         ctx.fillRect(x - candleW / 2, curSubTop + volH - h - 4, candleW, h);
-      });
+      }
       curSubTop += volH;
     }
 
@@ -350,20 +577,32 @@ export const CandlestickChart: React.FC<Props> = ({
       ctx.lineTo(plotW, curSubTop);
       ctx.stroke();
 
-      const rsiSlice = smc.rsi14.slice(activeSliceStart, activeSliceEnd);
       ctx.strokeStyle = '#A78BFA';
       ctx.lineWidth = 1.4;
       ctx.beginPath();
-      rsiSlice.forEach((val, i) => {
+      let lastRsi = 50;
+      let started = false;
+      for (let i = 0; i < vc; i++) {
+        const idx = windowStart + i;
+        const val = idx >= 0 && idx < smc.rsi14.length ? smc.rsi14[idx] : null;
+        if (val === null || !Number.isFinite(val)) {
+          started = false;
+          continue;
+        }
+        lastRsi = val;
         const x = xForIdx(i);
         const y = curSubTop + 48 - (val / 100) * 42;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
       ctx.fillStyle = '#94A3B8';
       ctx.font = '10px "JetBrains Mono", monospace';
-      ctx.fillText(`RSI 14: ${(rsiSlice[rsiSlice.length - 1] ?? 50).toFixed(1)}`, 6, curSubTop + 12);
+      ctx.fillText(`RSI 14: ${lastRsi.toFixed(1)}`, 6, curSubTop + 12);
       curSubTop += 58;
     }
 
@@ -375,23 +614,30 @@ export const CandlestickChart: React.FC<Props> = ({
       ctx.lineTo(plotW, curSubTop);
       ctx.stroke();
 
-      const histSlice = smc.macdHist.slice(activeSliceStart, activeSliceEnd);
-      const maxAbs = Math.max(0.0001, ...histSlice.map((v) => Math.abs(v)));
+      let maxAbs = 0.0001;
+      for (let i = 0; i < vc; i++) {
+        const idx = windowStart + i;
+        const v = idx >= 0 && idx < smc.macdHist.length ? smc.macdHist[idx] : null;
+        if (v !== null && Number.isFinite(v)) maxAbs = Math.max(maxAbs, Math.abs(v));
+      }
       const midY = curSubTop + 30;
-      histSlice.forEach((v, i) => {
+      for (let i = 0; i < vc; i++) {
+        const idx = windowStart + i;
+        const v = idx >= 0 && idx < smc.macdHist.length ? smc.macdHist[idx] : null;
+        if (v === null || !Number.isFinite(v)) continue;
         const x = xForIdx(i);
         const h = (v / maxAbs) * 20;
         ctx.fillStyle = v >= 0 ? 'rgba(16, 185, 129, 0.7)' : 'rgba(239, 68, 68, 0.7)';
         if (h >= 0) ctx.fillRect(x - candleW / 2, midY - h, candleW, h);
         else ctx.fillRect(x - candleW / 2, midY, candleW, -h);
-      });
+      }
       ctx.fillStyle = '#94A3B8';
       ctx.font = '10px "JetBrains Mono", monospace';
       ctx.fillText('MACD (12,26,9)', 6, curSubTop + 12);
     }
 
     // Crosshair hover guide
-    if (hoverIdx !== null && visibleCandles[hoverIdx]) {
+    if (hoverIdx !== null && slotCandle(hoverIdx)) {
       const hx = Math.round(xForIdx(hoverIdx)) + 0.5;
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.4)';
       ctx.setLineDash([2, 2]);
@@ -409,8 +655,11 @@ export const CandlestickChart: React.FC<Props> = ({
     ctx.lineTo(plotW + 0.5, height);
     ctx.stroke();
   }, [
-    visibleCandles,
+    candles,
     smc,
+    vc,
+    total,
+    windowStart,
     chartMode,
     showEma,
     showVol,
@@ -419,57 +668,96 @@ export const CandlestickChart: React.FC<Props> = ({
     showMacd,
     expanded,
     hoverIdx,
-    activeSliceStart,
-    activeSliceEnd,
     containerWidth,
+    priceScale,
+    pricePanFrac,
+    paperPositions,
     feedHealth,
     dec,
   ]);
 
-  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    dragStateRef.current = {
-      active: true,
-      startX: e.clientX,
-      startPan: clampedPan,
-    };
-  };
-
-  const handleMouseUp = () => {
-    dragStateRef.current.active = false;
-  };
-
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const plotW = Math.max(200, rect.width - 74);
+    const x = e.clientX - rect.left;
+    const onPriceAxis = x > plotW;
+    const mode: 'pan' | 'price-scale' | 'price-pan' = onPriceAxis
+      ? 'price-scale'
+      : e.shiftKey
+      ? 'price-pan'
+      : 'pan';
+    dragStateRef.current = {
+      active: true,
+      mode,
+      startX: e.clientX,
+      startY: e.clientY,
+      startPan: clampedPan,
+      startPriceScale: priceScale,
+      startPricePan: pricePanFrac,
+    };
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  };
 
-    if (dragStateRef.current.active && visibleCandles.length > 0) {
-      const dx = e.clientX - dragStateRef.current.startX;
-      const stepX = plotW / visibleCandles.length;
-      const barShift = Math.round(dx / Math.max(4, stepX));
-      const nextPan = Math.min(maxPan, Math.max(0, dragStateRef.current.startPan + barShift));
-      setPanOffset(nextPan);
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    dragStateRef.current.active = false;
+    e.currentTarget.releasePointerCapture?.(e.pointerId);
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const plotW = Math.max(200, rect.width - 74);
+    const x = e.clientX - rect.left;
+    if (x > plotW) commitPrice(1, 0);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const plotW = Math.max(200, rect.width - 74);
+    const x = e.clientX - rect.left;
+    const drag = dragStateRef.current;
+
+    if (drag.active) {
+      if (drag.mode === 'pan') {
+        if (total > 0) {
+          const dx = e.clientX - drag.startX;
+          const stepX = plotW / Math.max(1, vc);
+          const barShift = Math.round(dx / Math.max(3, stepX));
+          const nextPan = Math.min(maxOlderPan, Math.max(minFuturePan, drag.startPan + barShift));
+          commitView(visibleCount, nextPan);
+        }
+        const dy = e.clientY - drag.startY;
+        if (dy !== 0) {
+          commitPrice(
+            drag.startPriceScale,
+            drag.startPricePan + (dy / Math.max(120, rect.height)) * 1.5
+          );
+        }
+      } else if (drag.mode === 'price-scale') {
+        const dy = e.clientY - drag.startY;
+        commitPrice(drag.startPriceScale * Math.exp(dy * 0.006), drag.startPricePan);
+      } else if (drag.mode === 'price-pan') {
+        const dy = e.clientY - drag.startY;
+        commitPrice(
+          drag.startPriceScale,
+          drag.startPricePan + (dy / Math.max(120, rect.height)) * 1.5
+        );
+      }
     }
 
-    const x = e.clientX - rect.left;
-    if (x < 0 || x > plotW || visibleCandles.length === 0) {
+    e.currentTarget.style.cursor = drag.active
+      ? drag.mode === 'price-scale'
+        ? 'ns-resize'
+        : 'grabbing'
+      : x > plotW
+      ? 'ns-resize'
+      : 'crosshair';
+
+    if (x < 0 || x > plotW || total === 0) {
       setHoverIdx(null);
       return;
     }
-    const idx = Math.min(
-      visibleCandles.length - 1,
-      Math.max(0, Math.floor((x / plotW) * visibleCandles.length))
-    );
+    const idx = Math.min(vc - 1, Math.max(0, Math.floor((x / plotW) * vc)));
     setHoverIdx(idx);
-  };
-
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    if (Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
-      const step = e.deltaY > 0 ? 10 : -10;
-      setVisibleCount((n) => Math.min(candles.length || 180, Math.max(25, n + step)));
-    } else if (Math.abs(e.deltaX) > 2) {
-      const shift = e.deltaX > 0 ? -4 : 4;
-      setPanOffset((p) => Math.min(maxPan, Math.max(0, p + shift)));
-    }
   };
 
   const healthMeta: Record<
@@ -625,7 +913,7 @@ export const CandlestickChart: React.FC<Props> = ({
             <button
               type="button"
               title="Zoom In"
-              onClick={() => setVisibleCount((n) => Math.max(25, n - 20))}
+              onClick={() => commitView(visibleCount / 1.3, panOffset)}
               className="p-1.5 rounded bg-[#080C14] border border-[#1B2538] text-slate-300 hover:text-white"
             >
               <ZoomIn className="w-3.5 h-3.5" />
@@ -633,7 +921,7 @@ export const CandlestickChart: React.FC<Props> = ({
             <button
               type="button"
               title="Zoom Out"
-              onClick={() => setVisibleCount((n) => Math.min(candles.length || 180, n + 20))}
+              onClick={() => commitView(visibleCount * 1.3, panOffset)}
               className="p-1.5 rounded bg-[#080C14] border border-[#1B2538] text-slate-300 hover:text-white"
             >
               <ZoomOut className="w-3.5 h-3.5" />
@@ -642,8 +930,8 @@ export const CandlestickChart: React.FC<Props> = ({
               type="button"
               title="Auto Reset Pan & Zoom"
               onClick={() => {
-                setVisibleCount(95);
-                setPanOffset(0);
+                commitView(95, 0);
+                commitPrice(1, 0);
               }}
               className="p-1.5 rounded bg-[#080C14] border border-[#1B2538] text-slate-300 hover:text-white"
             >
@@ -711,15 +999,19 @@ export const CandlestickChart: React.FC<Props> = ({
       <div ref={containerRef} className="relative w-full">
         <canvas
           ref={canvasRef}
-          onMouseDown={handleMouseDown}
-          onMouseUp={handleMouseUp}
-          onMouseMove={handleMouseMove}
-          onMouseLeave={() => {
-            dragStateRef.current.active = false;
+          onPointerDown={handlePointerDown}
+          onPointerUp={handlePointerUp}
+          onPointerMove={handlePointerMove}
+          onPointerCancel={handlePointerUp}
+          onDoubleClick={handleDoubleClick}
+          onPointerLeave={(e) => {
+            if (!e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+              dragStateRef.current.active = false;
+            }
+            e.currentTarget.style.cursor = '';
             setHoverIdx(null);
           }}
-          onWheel={handleWheel}
-          className="block w-full cursor-crosshair select-none"
+          className="block w-full cursor-crosshair active:cursor-grabbing select-none touch-none"
         />
       </div>
     </div>

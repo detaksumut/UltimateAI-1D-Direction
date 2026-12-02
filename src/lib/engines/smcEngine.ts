@@ -12,6 +12,7 @@ import type {
   SmcDataQuality,
   SmcFairValueGap,
   SmcMarketStructureInfo,
+  SmcConservativeTargetSource,
   SmcOrderBlock,
   SmcSetupStage,
   SmcSetupType,
@@ -141,6 +142,8 @@ interface InternalStructureAnalysis {
   chartMarkers: ChartMarker[];
   lastSwingHigh: number | null;
   lastSwingLow: number | null;
+  swingHighPrices: number[];
+  swingLowPrices: number[];
   atr: number;
 }
 
@@ -171,6 +174,8 @@ function analyzeSwingStructure(
       chartMarkers,
       lastSwingHigh: null,
       lastSwingLow: null,
+      swingHighPrices: [],
+      swingLowPrices: [],
       atr: 0,
     };
   }
@@ -534,7 +539,71 @@ function analyzeSwingStructure(
     chartMarkers: chartMarkers.slice(-4),
     lastSwingHigh,
     lastSwingLow,
+    swingHighPrices: swingHighs.map((p) => p.price),
+    swingLowPrices: swingLows.map((p) => p.price),
     atr,
+  };
+}
+
+// =========================================================================
+// JINI Three-Tier Targets: Conservative (TP-K) / Normative (TP1) / Extreme (TP2)
+// =========================================================================
+export interface ConservativeTargetResult {
+  price: number;
+  distance: number;
+  source: SmcConservativeTargetSource;
+}
+
+/**
+ * Conservative target (TP-K). Defaults to 1.0R, prefers the nearest valid internal
+ * swing inside [0.8R, TP1], then clamps to [0.8R, TP1 - 0.2R]. Uses the same risk
+ * unit (entry -> stop loss) as TP1/TP2 so all R multiples share one basis.
+ */
+export function computeConservativeTarget(args: {
+  direction: 'BUY' | 'SELL';
+  entry: number;
+  risk: number;
+  takeProfit1: number;
+  internalSwings?: number[];
+  decimals?: number;
+}): ConservativeTargetResult {
+  const { direction, entry, takeProfit1 } = args;
+  const dec = args.decimals ?? 2;
+  const dir = direction === 'BUY' ? 1 : -1;
+  const risk = Math.abs(args.risk);
+  const tp1Distance = (takeProfit1 - entry) * dir;
+  const minDistance = risk * 0.8;
+  const maxDistance = tp1Distance - risk * 0.2;
+
+  let distance = risk * 1.0;
+  let source: SmcConservativeTargetSource = 'DEFAULT_1R';
+
+  const candidates = (args.internalSwings ?? [])
+    .map((price) => (price - entry) * dir)
+    .filter(
+      (d) => Number.isFinite(d) && d >= minDistance && d <= tp1Distance
+    )
+    .sort((a, b) => a - b);
+
+  if (candidates.length > 0) {
+    distance = candidates[0];
+    source = 'INTERNAL_SWING';
+  }
+
+  if (distance < minDistance) {
+    distance = minDistance;
+    source = 'CLAMPED_MIN';
+  }
+  if (distance > maxDistance) {
+    distance = maxDistance;
+    source = 'CLAMPED_MAX';
+  }
+
+  const price = entry + dir * distance;
+  return {
+    price: Number(price.toFixed(dec)),
+    distance: Number(distance.toFixed(dec)),
+    source,
   };
 }
 
@@ -923,9 +992,12 @@ export function computeSmcSignal(params: {
   let plannedDirection: 'BUY' | 'SELL' | 'NONE' = candidateSide;
   let setupStage: SmcSetupStage = 'NO_SETUP';
   let entry: number | null = null;
+  let actualEntry: number | null = null;
   let stopLoss: number | null = null;
   let takeProfit1: number | null = null;
   let takeProfit2: number | null = null;
+  let takeProfitConservative: number | null = null;
+  let takeProfitConservativeSource: SmcConservativeTargetSource | null = null;
   let riskReward: string | null = null;
   let confidence: number | null = null;
   const confidenceReasons: string[] = [];
@@ -1013,6 +1085,19 @@ export function computeSmcSignal(params: {
 
     const rrRatio = Math.abs(finalTp1 - plannedEntry) / Math.max(0.0001, actualRisk);
 
+    // Conservative (TP-K) target: nearest valid internal swing, else 1.0R, clamped
+    // between 0.8R and TP1 - 0.2R. Same risk basis as TP1/TP2.
+    const conservativeTarget = computeConservativeTarget({
+      direction: isBuy ? 'BUY' : 'SELL',
+      entry: plannedEntry,
+      risk: actualRisk,
+      takeProfit1: finalTp1,
+      internalSwings: isBuy
+        ? [...execStruct.swingHighPrices, ...struct.swingHighPrices]
+        : [...execStruct.swingLowPrices, ...struct.swingLowPrices],
+      decimals: dec,
+    });
+
     // Entry validation rules by setup type:
     // Reversal setups require Liquidity/Absorption + (Displacement OR MSS/CHoCH) + OB/FVG/Reclaim
     // Continuation setups require Structure BOS + Displacement + OB/FVG (never touching OB/FVG alone!)
@@ -1042,6 +1127,8 @@ export function computeSmcSignal(params: {
       stopLoss = Number(finalSl.toFixed(dec));
       takeProfit1 = Number(finalTp1.toFixed(dec));
       takeProfit2 = Number(finalTp2.toFixed(dec));
+      takeProfitConservative = conservativeTarget.price;
+      takeProfitConservativeSource = conservativeTarget.source;
       riskReward = `1 : ${rrRatio.toFixed(1)}`;
 
       const zoneTolerance = activeAtr * 0.45;
@@ -1056,7 +1143,7 @@ export function computeSmcSignal(params: {
       if (inEntryZoneNow && feedHealth !== 'DISCONNECTED' && feedHealth !== 'MARKET_CLOSED') {
         setupStage = 'ENTRY_TRIGGERED';
         signal = candidateSide;
-        entry = Number((isBuy ? liveAsk || spotMid : liveBid || spotMid).toFixed(dec));
+        actualEntry = Number((isBuy ? liveAsk || spotMid : liveBid || spotMid).toFixed(dec));
       } else {
         setupStage = 'SETUP_CONFIRMED';
         signal = 'WAIT';
@@ -1223,10 +1310,14 @@ export function computeSmcSignal(params: {
         ? 'STALE'
         : 'FRESH',
     entry,
+    plannedEntry: entry,
+    actualEntry,
     entryZone,
     stopLoss,
     takeProfit1,
     takeProfit2,
+    takeProfitConservative,
+    takeProfitConservativeSource,
     riskReward,
     confidence,
     confidenceReasons,

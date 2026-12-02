@@ -81,12 +81,6 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
   const [relayBusy, setRelayBusy] = useState(false);
   const [relayFeedback, setRelayFeedback] = useState<string | null>(null);
 
-  // Sample MT5 Push Relay fields (editable so trader can test real push payload)
-  const [mt5BuyVol, setMt5BuyVol] = useState('1480');
-  const [mt5SellVol, setMt5SellVol] = useState('920');
-  const [mt5BidDepth, setMt5BidDepth] = useState('640');
-  const [mt5AskDepth, setMt5AskDepth] = useState('410');
-
   const backtest: BacktestSummary = useMemo(
     () =>
       runWalkForwardBacktest({
@@ -124,26 +118,28 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
     setRelayBusy(true);
     setRelayFeedback(null);
     try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const bid = payload.bidPrice || 0;
+      const ask = payload.askPrice || 0;
       const res = await fetch('/api/bridge/mt5-push', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           instrument,
-          bid: payload.bidPrice || 2650,
-          ask: payload.askPrice || 2650.54,
-          buyVolume: Number(mt5BuyVol) || 0,
-          sellVolume: Number(mt5SellVol) || 0,
-          bidDepthQty: Number(mt5BidDepth) || 0,
-          askDepthQty: Number(mt5AskDepth) || 0,
-          largeBuyNotionalUsd: Number(mt5BuyVol) > Number(mt5SellVol) ? 1450000 : 420000,
-          largeSellNotionalUsd: Number(mt5SellVol) > Number(mt5BuyVol) ? 1380000 : 390000,
-          openInterest: 482310,
-          openInterestDeltaPct: 2.4,
-          sourceName: 'MT5 XM Local Bridge',
+          serverTime: nowSec,
+          utcTime: nowSec,
+          serverUtcOffsetSec: 0,
+          sourceName: 'JINI UI Test Tick (not a broker feed)',
+          tick: { bid, ask, spread: Number(Math.max(0, ask - bid).toFixed(2)), time: nowSec },
         }),
       });
-      if (!res.ok) throw new Error('Gagal mengirim snapshot MT5 Relay');
-      setRelayFeedback('Snapshot MT5 Push Relay diterima dan Trade 1D diperbarui.');
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(
+          data?.errors?.[0] || data?.error || 'Gagal mengirim test tick MT5 Relay'
+        );
+      }
+      setRelayFeedback('Test tick diterima. Data produksi harus dikirim oleh EA JINI_MT5_Bridge.mq5.');
       await onRefreshMarket();
     } catch (e) {
       setRelayFeedback(e instanceof Error ? e.message : 'Gagal push MT5');
@@ -585,127 +581,6 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Order Book, Large Trade Proxy, Historical Flow Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div className="bg-[#0B111C] border border-[#1B2538] rounded-md p-3.5 space-y-2 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-white">Order Book / Market Depth</span>
-                <span className="font-mono text-[11px] text-sky-400">
-                  {trade1d.orderBook.available ? 'LIVE' : 'UNAVAILABLE'}
-                </span>
-              </div>
-              {trade1d.orderBook.available ? (
-                <div className="space-y-1.5 font-mono tabular-nums text-[11px]">
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Antrean Bid</span>
-                    <span className="text-emerald-400">
-                      {trade1d.orderBook.totalBidQty.toLocaleString('en-US')}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Antrean Ask</span>
-                    <span className="text-rose-400">
-                      {trade1d.orderBook.totalAskQty.toLocaleString('en-US')}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Imbalance</span>
-                    <span className="text-white">{trade1d.orderBook.imbalancePct}%</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Bid / Ask Wall</span>
-                    <span className="text-slate-200">
-                      {trade1d.orderBook.bidWallPrice?.toFixed(dec)} /{' '}
-                      {trade1d.orderBook.askWallPrice?.toFixed(dec)}
-                    </span>
-                  </div>
-                </div>
-              ) : (
-                <p className="text-[11px] text-slate-400">{trade1d.orderBook.source}</p>
-              )}
-            </div>
-
-            <div className="bg-[#0B111C] border border-[#1B2538] rounded-md p-3.5 space-y-2 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-white">Large Trade Activity</span>
-                <span className="font-mono text-[11px] text-sky-400">
-                  {trade1d.largeTrades.available ? 'LIVE' : 'UNAVAILABLE'}
-                </span>
-              </div>
-              {trade1d.largeTrades.available ? (
-                <div className="space-y-1.5 font-mono tabular-nums text-[11px]">
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Label Proxy</span>
-                    <span className="text-slate-200">Institutional Proxy</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Large BUY Prints</span>
-                    <span className="text-emerald-400">
-                      {trade1d.largeTrades.largeBuyCount} ($
-                      {(trade1d.largeTrades.largeBuyNotionalUsd / 1000).toFixed(0)}k)
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Large SELL Prints</span>
-                    <span className="text-rose-400">
-                      {trade1d.largeTrades.largeSellCount} ($
-                      {(trade1d.largeTrades.largeSellNotionalUsd / 1000).toFixed(0)}k)
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Eksekusi Bertahap</span>
-                    <span className="text-white">
-                      {trade1d.largeTrades.staggeredExecutionDetected ? 'Terdeteksi' : 'Minimal'}
-                    </span>
-                  </div>
-                </div>
-              ) : (
-                <p className="text-[11px] text-slate-400">
-                  Feed transaksi ukuran besar belum terhubung. JINI tidak mengarang klasifikasi pelaku.
-                </p>
-              )}
-            </div>
-
-            <div className="bg-[#0B111C] border border-[#1B2538] rounded-md p-3.5 space-y-2 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-white">Historical Market Memory</span>
-                <span className="font-mono text-[11px] text-sky-400">D-1 · 3D · 5D</span>
-              </div>
-              {trade1d.historicalFlow.available ? (
-                <div className="space-y-1.5 font-mono tabular-nums text-[11px]">
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Prev Day H / L</span>
-                    <span className="text-white">
-                      {trade1d.historicalFlow.prevDayHigh.toFixed(dec)} /{' '}
-                      {trade1d.historicalFlow.prevDayLow.toFixed(dec)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">3D Range</span>
-                    <span className="text-slate-200">
-                      {trade1d.historicalFlow.threeDayLow.toFixed(dec)} –{' '}
-                      {trade1d.historicalFlow.threeDayHigh.toFixed(dec)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">5D Range</span>
-                    <span className="text-slate-200">
-                      {trade1d.historicalFlow.fiveDayLow.toFixed(dec)} –{' '}
-                      {trade1d.historicalFlow.fiveDayHigh.toFixed(dec)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">ATR(14) D1</span>
-                    <span className="text-sky-300">
-                      {trade1d.historicalFlow.atr14Daily.toFixed(dec)}
-                    </span>
-                  </div>
-                </div>
-              ) : (
-                <p className="text-[11px] text-slate-400">Data historis D1 sedang dimuat.</p>
-              )}
-            </div>
-          </div>
         </div>
       )}
 
@@ -934,7 +809,7 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
               </span>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+            <div className="grid grid-cols-1 md:grid-cols-5 gap-3 text-xs">
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">
                   Sumber Utama Gold (XAUUSD)
@@ -949,8 +824,9 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
                   }
                   className="w-full bg-[#080D16] border border-[#1B2538] rounded px-2.5 py-1.5 text-slate-100"
                 >
-                  <option value="COMEX_PRIMARY">COMEX Futures Utama + MT5 Pembanding</option>
-                  <option value="MT5_PRIMARY">MT5 XM Utama + COMEX Konfirmasi</option>
+                  <option value="MT5_PRIMARY">
+                    XM MT5 LIVE via LocalRouter 20200 (satu-satunya sumber)
+                  </option>
                 </select>
               </div>
 
@@ -968,9 +844,9 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
                   }
                   className="w-full bg-[#080D16] border border-[#1B2538] rounded px-2.5 py-1.5 text-slate-100"
                 >
-                  <option value="BINANCE_SPOT_PERP">Binance Spot + Futures BTCUSDT</option>
-                  <option value="MT5_PRIMARY">MT5 XM Utama + Exchange Konfirmasi</option>
-                  <option value="MULTI_EXCHANGE_MT5">Gabungan Multi-Exchange + MT5 XM</option>
+                  <option value="MT5_PRIMARY">
+                    XM MT5 LIVE via LocalRouter 20200 (satu-satunya sumber)
+                  </option>
                 </select>
               </div>
 
@@ -1010,6 +886,29 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
                   }
                   className="w-full bg-[#080D16] border border-[#1B2538] rounded px-2.5 py-1.5 font-mono text-slate-100"
                 />
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Kalibrasi Harga Gold (USD)
+                </label>
+                <input
+                  type="number"
+                  step={0.1}
+                  value={bridgeConfig.goldPriceOffset}
+                  onChange={(e) =>
+                    onUpdateBridgeConfig({
+                      ...bridgeConfig,
+                      goldPriceOffset: Number.isFinite(Number(e.target.value))
+                        ? Number(e.target.value)
+                        : 0,
+                    })
+                  }
+                  className="w-full bg-[#080D16] border border-[#1B2538] rounded px-2.5 py-1.5 font-mono text-slate-100"
+                />
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Geser semua harga PAXG agar sejajar chart XM (mis. +6.5).
+                </p>
               </div>
             </div>
           </div>
@@ -1280,48 +1179,10 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
                 </span>
               </div>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Kirim payload snapshot dari MT5 Local Bridge Anda atau uji injeksi Executed BUY/SELL
-                & DOM L2 secara langsung ke endpoint relay server.
+                Data produksi dikirim oleh EA <span className="font-mono">JINI_MT5_Bridge.mq5</span>{' '}
+                (tick + OHLC M1–D1 + DOM bila tersedia). Tombol di bawah hanya mengirim test tick
+                dari harga chart; tidak ada BUY/SELL aggressor atau DOM yang dikarang.
               </p>
-
-              <div className="grid grid-cols-2 gap-2 text-xs font-mono">
-                <div>
-                  <label className="block text-[10px] text-slate-400 mb-1">Executed BUY Vol</label>
-                  <input
-                    type="number"
-                    value={mt5BuyVol}
-                    onChange={(e) => setMt5BuyVol(e.target.value)}
-                    className="w-full bg-[#080D16] border border-[#1B2538] rounded px-2 py-1 text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] text-slate-400 mb-1">Executed SELL Vol</label>
-                  <input
-                    type="number"
-                    value={mt5SellVol}
-                    onChange={(e) => setMt5SellVol(e.target.value)}
-                    className="w-full bg-[#080D16] border border-[#1B2538] rounded px-2 py-1 text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] text-slate-400 mb-1">DOM Bid Qty</label>
-                  <input
-                    type="number"
-                    value={mt5BidDepth}
-                    onChange={(e) => setMt5BidDepth(e.target.value)}
-                    className="w-full bg-[#080D16] border border-[#1B2538] rounded px-2 py-1 text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] text-slate-400 mb-1">DOM Ask Qty</label>
-                  <input
-                    type="number"
-                    value={mt5AskDepth}
-                    onChange={(e) => setMt5AskDepth(e.target.value)}
-                    className="w-full bg-[#080D16] border border-[#1B2538] rounded px-2 py-1 text-white"
-                  />
-                </div>
-              </div>
 
               <div className="flex items-center gap-2">
                 <button
@@ -1331,7 +1192,7 @@ export const BottomWorkspaceTabs: React.FC<Props> = ({
                   className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-sky-600 hover:bg-sky-500 text-white rounded transition-colors"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  Kirim Snapshot MT5
+                  Kirim Test Tick
                 </button>
                 {payload.mt5BridgeConnected && (
                   <button

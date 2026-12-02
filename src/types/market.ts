@@ -2,10 +2,29 @@ export type Instrument = 'XAUUSD' | 'BTCUSDT';
 
 export type Timeframe = 'M1' | 'M5' | 'M15' | 'M30' | 'M45' | 'H1' | 'H2' | 'H4' | 'D1';
 
-export type GoldPrimarySource = 'COMEX_PRIMARY' | 'MT5_PRIMARY';
+export type GoldPrimarySource = 'COMEX_PRIMARY' | 'MT5_PRIMARY' | 'PAXG_PRIMARY';
 export type BtcPrimarySource = 'BINANCE_SPOT_PERP' | 'MT5_PRIMARY' | 'MULTI_EXCHANGE_MT5';
 
 export type FeedHealthStatus = 'LIVE' | 'STALE' | 'DISCONNECTED' | 'MARKET_CLOSED';
+
+export type FeedValidityStatus =
+  | 'LIVE'
+  | 'STALE'
+  | 'UNAVAILABLE'
+  | 'INVALID_TIMESTAMP'
+  | 'PROXY_REJECTED'
+  | 'MARKET_CLOSED';
+
+export interface MarketFeedValidity {
+  valid: boolean;
+  status: FeedValidityStatus;
+  source: string;
+  dataMode: string;
+  reason: string;
+  ageSec: number | null;
+  isProxy: boolean;
+  checkedAtIso: string;
+}
 
 export interface Candle {
   time: number; // unix seconds
@@ -285,6 +304,12 @@ export interface SmcDataQuality {
   missingFeeds: string[];
 }
 
+export type SmcConservativeTargetSource =
+  | 'INTERNAL_SWING'
+  | 'DEFAULT_1R'
+  | 'CLAMPED_MIN'
+  | 'CLAMPED_MAX';
+
 export interface SmcSignalResult {
   instrument: Instrument;
   timeframe: Timeframe;
@@ -299,6 +324,8 @@ export interface SmcSignalResult {
   gateStatus: string;
   dataFreshness: 'FRESH' | 'DELAYED' | 'STALE' | 'MARKET_CLOSED';
   entry: number | null;
+  plannedEntry?: number | null;
+  actualEntry?: number | null;
   entryZone?: {
     low: number;
     high: number;
@@ -308,6 +335,8 @@ export interface SmcSignalResult {
   stopLoss: number | null;
   takeProfit1: number | null;
   takeProfit2: number | null;
+  takeProfitConservative?: number | null;
+  takeProfitConservativeSource?: SmcConservativeTargetSource | null;
   riskReward: string | null;
   confidence: number | null;
   confidenceReasons?: string[];
@@ -740,6 +769,7 @@ export interface MarketPayload {
   externalFactors: ExternalFactorItem[];
   feedAudit: FeedAuditItem[];
   mt5BridgeConnected: boolean;
+  feedValidity?: MarketFeedValidity;
   marketStatus: 'OPEN' | 'CLOSED';
   lastMarketTimeIso: string;
   fetchedAtIso: string;
@@ -807,6 +837,7 @@ export interface BridgeConfig {
   btcPrimarySource: BtcPrimarySource;
   spreadCostBps: number;
   slippageCostBps: number;
+  goldPriceOffset: number;
 }
 
 export interface BacktestTradeRow {

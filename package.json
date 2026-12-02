@@ -4,18 +4,22 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
-    "start": "NODE_ENV=production tsx server.ts",
+    "dev": "bun run server.ts",
+    "start": "NODE_ENV=production bun run server.ts",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "bun run tests/nineRouter.test.ts && bun run tests/threeTierTp.test.ts && bun run tests/mt5Bridge.test.ts && bun run tests/mt5Account.test.ts && bun run tests/localRouterAccount.test.ts && bun run tests/executionService.test.ts && bun run tests/startupGuard.test.ts && bun run tests/paperConservativeBackfill.test.ts && bun run tests/paperRecap.test.ts && bun run tests/xmMarketSource.test.ts && bun run src/lib/engines/smcRegression.test.ts",
+    "test:tp": "bun run tests/threeTierTp.test.ts",
+    "audit:9router": "bun run scripts/nine-router-audit.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
+    "better-sqlite3": "^13.2.0",
     "dotenv": "^17.2.3",
     "eslint": "^10.16.0",
     "express": "^4.21.2",
@@ -27,6 +31,8 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -34,7 +40,6 @@
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
   }
 }

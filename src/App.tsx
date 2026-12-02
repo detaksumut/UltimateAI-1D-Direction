@@ -1,19 +1,30 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { LogIn, LogOut, RefreshCw, Copy, Check } from 'lucide-react';
+import { signInWithGoogle, signOutUser, subscribeAuth } from './lib/firebase';
 import {
   appendMonitoringUpdate,
   finalizeEodEvaluation,
   loadBridgeConfig,
   lockPreLondonForecast,
   saveBridgeConfig,
-  signInWithGoogle,
-  signOutUser,
-  subscribeAuth,
   subscribeUserForecasts,
-  testFirestoreConnection,
-} from './lib/firebase';
+  testLocalStoreConnection,
+} from './lib/localStore';
 import { computeSmcSignal } from './lib/engines/smcEngine';
+import {
+  advancePositions,
+  fetchDeletedPaperKeys,
+  fetchPaperPositions,
+  filterOutDeleted,
+  loadPaperPositions,
+  mergePaperPositions,
+  positionsEqual,
+  savePaperPositions,
+  syncPaperPositions,
+  tryOpenFromSignal,
+  type PaperPosition,
+} from './lib/paperTrading';
 import {
   getInstrumentTradingDayContext,
   loadDailyDirectionSession,
@@ -34,6 +45,8 @@ import type {
   Timeframe,
 } from './types/market';
 import { CandlestickChart } from './components/CandlestickChart';
+import { AccountPositionsPanel } from './components/AccountPositionsPanel';
+import { PaperPositionsPanel } from './components/PaperPositionsPanel';
 import { LeftSidebar } from './components/LeftSidebar';
 import { RightSignalPanel } from './components/RightSignalPanel';
 import {
@@ -87,12 +100,14 @@ function TerminalWorkspace() {
   const payloadRef = useRef<MarketPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
+  const [feedIssue, setFeedIssue] = useState<string | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
   const [lastTickAtMs, setLastTickAtMs] = useState<number>(0);
   const [nowClockMs, setNowClockMs] = useState<number>(() => Date.now());
 
   const [user, setUser] = useState<User | null>(null);
   const [forecasts, setForecasts] = useState<DailyForecastRecord[]>([]);
+  const [paperPositions, setPaperPositions] = useState<PaperPosition[]>([]);
   const [isLocking, setIsLocking] = useState(false);
   const [lockMessage, setLockMessage] = useState<string | null>(null);
   const [copiedLevel, setCopiedLevel] = useState<string | null>(null);
@@ -100,14 +115,15 @@ function TerminalWorkspace() {
   const loggedRevisionIdsRef = useRef<Set<string>>(new Set());
 
   const [bridgeConfig, setBridgeConfig] = useState<Omit<BridgeConfig, 'userId'>>({
-    goldPrimarySource: 'COMEX_PRIMARY',
-    btcPrimarySource: 'BINANCE_SPOT_PERP',
+    goldPrimarySource: 'MT5_PRIMARY',
+    btcPrimarySource: 'MT5_PRIMARY',
     spreadCostBps: 4,
     slippageCostBps: 3,
+    goldPriceOffset: 0,
   });
 
   useEffect(() => {
-    testFirestoreConnection();
+    testLocalStoreConnection();
     const unsub = subscribeAuth((u) => {
       setUser(u);
     });
@@ -115,25 +131,23 @@ function TerminalWorkspace() {
   }, []);
 
   useEffect(() => {
-    if (!user) {
-      setForecasts([]);
-      return;
-    }
-    loadBridgeConfig(user.uid)
+    const ownerId = user?.uid ?? 'local-user';
+    loadBridgeConfig(ownerId)
       .then((cfg) => {
         if (cfg) {
           setBridgeConfig({
-            goldPrimarySource: cfg.goldPrimarySource,
-            btcPrimarySource: cfg.btcPrimarySource,
+            goldPrimarySource: 'MT5_PRIMARY',
+            btcPrimarySource: 'MT5_PRIMARY',
             spreadCostBps: cfg.spreadCostBps,
             slippageCostBps: cfg.slippageCostBps,
+            goldPriceOffset: cfg.goldPriceOffset ?? 0,
           });
         }
       })
       .catch(() => {});
 
     const unsub = subscribeUserForecasts(
-      user.uid,
+      ownerId,
       instrument,
       (records) => setForecasts(records),
       (err) => setLockMessage(err.message)
@@ -154,21 +168,27 @@ function TerminalWorkspace() {
     setLoading((prev) => (payloadRef.current === null ? true : prev));
     setFetchError(null);
     try {
-      const endpoint =
-        instrument === 'BTCUSDT'
-          ? `/api/market/btc?tf=${timeframe}&source=${bridgeConfig.btcPrimarySource}`
-          : `/api/market/gold?tf=${timeframe}&source=${bridgeConfig.goldPrimarySource}`;
+      // Single source of truth: XM MT5 via LocalRouter 20200. No PAXG/Yahoo
+      // fallback is requested for GOLD or BTC prices.
+      const endpoint = `/api/market/xm?instrument=${instrument}&tf=${timeframe}`;
       const res = await fetch(endpoint, { cache: 'no-store' });
       if (!res.ok) throw new Error(`Gagal memuat data pasar (${res.status})`);
       const data: MarketPayload = await res.json();
       setPayload(data);
-      setLastTickAtMs(Date.now());
+      if (data.feedValidity && !data.feedValidity.valid) {
+        setFeedIssue(`${data.feedValidity.status}: ${data.feedValidity.reason}`);
+        setLastTickAtMs(0);
+      } else {
+        setFeedIssue(null);
+        setLastTickAtMs(Date.now());
+      }
     } catch (err) {
+      setFeedIssue(null);
       setFetchError(err instanceof Error ? err.message : 'Gagal mengambil feed pasar.');
     } finally {
       setLoading(false);
     }
-  }, [instrument, timeframe, bridgeConfig.btcPrimarySource, bridgeConfig.goldPrimarySource]);
+  }, [instrument, timeframe]);
 
   useEffect(() => {
     setPayload(null);
@@ -184,11 +204,7 @@ function TerminalWorkspace() {
 
   // Continuous live tick stream via SSE (/api/stream/tick) for smooth active-candle updates
   useEffect(() => {
-    const sourceParam =
-      instrument === 'BTCUSDT' ? bridgeConfig.btcPrimarySource : bridgeConfig.goldPrimarySource;
-    const url = `/api/stream/tick?instrument=${instrument}&tf=${timeframe}&source=${encodeURIComponent(
-      sourceParam
-    )}`;
+    const url = `/api/stream/tick?instrument=${instrument}&tf=${timeframe}&feed=XM`;
     let es: EventSource | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let unmounted = false;
@@ -206,6 +222,7 @@ function TerminalWorkspace() {
           setSseConnected(true);
           setLastTickAtMs(Date.now());
           setFetchError(null);
+          setFeedIssue(null);
 
           setPayload((prev) => {
             if (!prev || prev.instrument !== tick.instrument) return prev;
@@ -293,9 +310,15 @@ function TerminalWorkspace() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       es?.close();
     };
-  }, [instrument, timeframe, bridgeConfig.btcPrimarySource, bridgeConfig.goldPrimarySource]);
+  }, [instrument, timeframe]);
 
   const feedHealth: FeedHealthStatus = useMemo(() => {
+    if (payload?.feedValidity && !payload.feedValidity.valid) {
+      return payload.feedValidity.status === 'STALE' ||
+        payload.feedValidity.status === 'MARKET_CLOSED'
+        ? 'STALE'
+        : 'DISCONNECTED';
+    }
     if (fetchError && !sseConnected) return 'DISCONNECTED';
     if (!payload) return 'STALE';
     if (payload.marketStatus === 'CLOSED') return 'MARKET_CLOSED';
@@ -420,6 +443,247 @@ function TerminalWorkspace() {
     });
   }, [payload, feedHealth, trade1d?.direction, nowClockMs]);
 
+  // Auto paper-trade: open one position per confirmed SMC BUY/SELL signal using exactly
+  // the signal's entry/SL/TP levels, then advance TP1/TP2/SL against the live price.
+  //
+  // Storage model: the backend is the shared source of truth (so localhost Chrome/Edge
+  // and the OBS browser source show the same history). localStorage stays as an offline
+  // mirror/fallback. Loading never deletes anything â€” local and server sets are unioned.
+  useEffect(() => {
+    const local = loadPaperPositions(instrument);
+    setPaperPositions(local);
+    let cancelled = false;
+    const seed = local.length > 0 ? syncPaperPositions(instrument, local) : fetchPaperPositions(instrument);
+    Promise.all([seed, fetchDeletedPaperKeys(instrument).catch(() => [] as string[])])
+      .then(([server, deletedKeys]) => {
+        if (cancelled || !Array.isArray(server)) return;
+        setPaperPositions((prev) => {
+          const merged = mergePaperPositions(prev, server);
+          const pruned = filterOutDeleted(merged, deletedKeys);
+          savePaperPositions(instrument, pruned);
+          return pruned;
+        });
+      })
+      .catch(() => {
+        // Server unreachable: keep the localStorage mirror working.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [instrument]);
+
+  useEffect(() => {
+    if (
+      !smc ||
+      !payload ||
+      smc.instrument !== instrument ||
+      payload.instrument !== instrument
+    ) {
+      return;
+    }
+    const bid = payload.bidPrice;
+    const ask = payload.askPrice;
+    setPaperPositions((prev) => {
+      const advanced = advancePositions(prev, bid, ask);
+      const opened = tryOpenFromSignal(smc, advanced);
+      if (!opened && advanced === prev) return prev;
+      const next = opened ? [opened, ...advanced] : advanced;
+      savePaperPositions(instrument, next);
+      void syncPaperPositions(instrument, next)
+        .then((server) => {
+          setPaperPositions((cur) => {
+            const merged = mergePaperPositions(cur, server);
+            if (positionsEqual(merged, cur)) return cur;
+            savePaperPositions(instrument, merged);
+            return merged;
+          });
+        })
+        .catch(() => {
+          // Keep local advance; server sync retried on next tick / poll.
+        });
+      return next;
+    });
+  }, [smc, payload, instrument]);
+
+  // Stage C2: forward each newly opened paper signal to the backend demo
+  // executor. The backend is the safety gate (execution flag, auto flag,
+  // fresh-signal guard, demo-only, lot cap, position cap). This effect only
+  // reports; it never decides to trade. Positions that existed before this
+  // page load are never replayed.
+  const clientBootIsoRef = useRef(new Date().toISOString());
+  const sentExecutionKeysRef = useRef<Set<string>>(new Set());
+  const inflightExecutionKeysRef = useRef<Set<string>>(new Set());
+  const paperPositionsRef = useRef<PaperPosition[]>([]);
+  const instrumentRef = useRef<Instrument>(instrument);
+  const d1BiasRef = useRef<'BULLISH' | 'BEARISH' | 'SIDEWAYS' | 'UNAVAILABLE'>(
+    'UNAVAILABLE'
+  );
+  const [executionRetryTick, setExecutionRetryTick] = useState(0);
+  const [executionNotice, setExecutionNotice] = useState<{
+    tone: 'ok' | 'warn' | 'error';
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    paperPositionsRef.current = paperPositions;
+  }, [paperPositions]);
+
+  useEffect(() => {
+    instrumentRef.current = instrument;
+  }, [instrument]);
+
+  // Trend Barometer 1D: the D1 structural bias the executor must respect.
+  useEffect(() => {
+    d1BiasRef.current =
+      smc?.mtfRows.find((row) => row.timeframe === 'D1')?.bias ?? 'UNAVAILABLE';
+  }, [smc]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const forward = async (position: PaperPosition) => {
+      const key = position.signalKey;
+      if (sentExecutionKeysRef.current.has(key)) return;
+      if (inflightExecutionKeysRef.current.has(key)) return;
+      inflightExecutionKeysRef.current.add(key);
+      const d1Bias = d1BiasRef.current;
+      const isContra =
+        (d1Bias === 'BULLISH' && position.direction === 'SELL') ||
+        (d1Bias === 'BEARISH' && position.direction === 'BUY');
+      try {
+        const response = await fetch('/api/execution/signal', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            signalId: `SMC-${key}`,
+            instrument: position.instrument,
+            side: position.direction,
+            stopLoss: position.stopLoss,
+            takeProfit: position.takeProfit1,
+            takeProfit2: position.takeProfit2,
+            timeframe: position.timeframe,
+            entry: position.entry,
+            eventUtcIso: position.openedAtIso,
+            active: true,
+            d1Bias,
+            confidence: position.confidence,
+          }),
+        });
+        const body = (await response.json().catch(() => null)) as
+          | { outcome?: string; reason?: string }
+          | null;
+
+        if (!response.ok && response.status !== 409) {
+          if (!cancelled) {
+            setExecutionNotice({
+              tone: 'error',
+              text: `Gagal mengirim sinyal ${position.instrument} ${position.direction} (HTTP ${response.status}). Akan dicoba lagi.`,
+            });
+          }
+          return;
+        }
+
+        // Terminal for this signal key: never resend after the executor
+        // accepted it (or explicitly reported execution disabled).
+        sentExecutionKeysRef.current.add(key);
+        if (cancelled) return;
+
+        const outcome = body?.outcome ?? (response.ok ? 'ORDER_SENT' : 'DISABLED');
+        if (outcome === 'ORDER_FILLED' || outcome === 'ORDER_CHECKED') {
+          setExecutionNotice({
+            tone: 'ok',
+            text: `Order ${isContra ? 'CONTRA ' : ''}${position.instrument} ${position.direction} tereksekusi (${outcome}).`,
+          });
+        } else if (outcome === 'DISABLED' || outcome === 'NOT_AUTO') {
+          setExecutionNotice({
+            tone: 'warn',
+            text: `Sinyal ${position.instrument} ${position.direction} tidak dieksekusi: ${outcome}.`,
+          });
+        } else {
+          setExecutionNotice({
+            tone: 'warn',
+            text: `${position.instrument} ${position.direction}: ${outcome}${
+              body?.reason ? ` — ${body.reason}` : ''
+            }`,
+          });
+        }
+      } catch {
+        if (!cancelled) {
+          setExecutionNotice({
+            tone: 'error',
+            text: `Gagal menghubungi executor untuk ${position.instrument}. Akan dicoba lagi.`,
+          });
+        }
+      } finally {
+        inflightExecutionKeysRef.current.delete(key);
+      }
+    };
+
+    for (const position of paperPositions) {
+      if (
+        position.status !== 'OPEN' ||
+        position.instrument !== instrument ||
+        position.signalKey.length === 0 ||
+        position.openedAtIso < clientBootIsoRef.current
+      ) {
+        continue;
+      }
+      void forward(position);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [paperPositions, instrument, executionRetryTick]);
+
+  // Retry pending forwards (network error / executor restart) without spamming:
+  // only bump the tick when an eligible signal is still unsent.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const pending = paperPositionsRef.current.some(
+        (p) =>
+          p.status === 'OPEN' &&
+          p.instrument === instrumentRef.current &&
+          p.signalKey.length > 0 &&
+          p.openedAtIso >= clientBootIsoRef.current &&
+          !sentExecutionKeysRef.current.has(p.signalKey) &&
+          !inflightExecutionKeysRef.current.has(p.signalKey)
+      );
+      if (pending) setExecutionRetryTick((t) => t + 1);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Periodic pull so a trade opened/closed in one client (e.g. OBS) appears in the
+  // other clients without waiting for a local price tick.
+  useEffect(() => {
+    let cancelled = false;
+    const pull = () => {
+      Promise.all([
+        fetchPaperPositions(instrument),
+        fetchDeletedPaperKeys(instrument).catch(() => [] as string[]),
+      ])
+        .then(([server, deletedKeys]) => {
+          if (cancelled || !Array.isArray(server)) return;
+          setPaperPositions((cur) => {
+            const merged = mergePaperPositions(cur, server);
+            const pruned = filterOutDeleted(merged, deletedKeys);
+            if (positionsEqual(pruned, cur)) return cur;
+            savePaperPositions(instrument, pruned);
+            return pruned;
+          });
+        })
+        .catch(() => {
+          // ignore transient pull failures
+        });
+    };
+    const timer = window.setInterval(pull, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [instrument]);
+
   useEffect(() => {
     if (!trade1dReconciled?.nextSessionState) return;
     const nextState = trade1dReconciled.nextSessionState;
@@ -439,7 +703,6 @@ function TerminalWorkspace() {
     const rev = trade1dReconciled.newRevision;
     if (
       rev &&
-      user &&
       todayLockedRecord &&
       todayLockedRecord.status !== 'EVALUATED_EOD' &&
       !loggedRevisionIdsRef.current.has(rev.id)
@@ -454,7 +717,7 @@ function TerminalWorkspace() {
           sessionPhase: new Date(rev.timestampIso).getUTCHours() >= 13 ? 'NEW_YORK' : 'LONDON',
           observedPrice: rev.observedPrice,
           pressureStatus: rev.newDirection === 'NEUTRAL' ? 'INVALIDATED' : 'CONFLICTING',
-          note: `[REVISI ${rev.previousDirection}→${rev.newDirection} · ${rev.id}] ${rev.aiReason}`,
+          note: `[REVISI ${rev.previousDirection}â†’${rev.newDirection} Â· ${rev.id}] ${rev.aiReason}`,
         }).catch(() => {});
       }
     }
@@ -467,7 +730,7 @@ function TerminalWorkspace() {
   }, [payload]);
 
   const handleLockPreLondon = async () => {
-    if (!user || !trade1d || !payload) return;
+    if (!trade1d || !payload) return;
     setIsLocking(true);
     setLockMessage(null);
     try {
@@ -477,7 +740,7 @@ function TerminalWorkspace() {
           .map((c) => `${c.id}(w=${c.weightPct},q=${c.qualityFactor}):${c.score ?? 'NA'}`)
           .join(' | ')
           .slice(0, 380);
-      await lockPreLondonForecast(user.uid, {
+      await lockPreLondonForecast(user?.uid ?? 'local-user', {
         instrument,
         tradingDate: todayKey,
         sessionBoundary: trade1d.sessionBoundary,
@@ -587,9 +850,7 @@ function TerminalWorkspace() {
 
   const handleUpdateBridgeConfig = async (next: Omit<BridgeConfig, 'userId'>) => {
     setBridgeConfig(next);
-    if (user) {
-      await saveBridgeConfig(user.uid, next);
-    }
+    await saveBridgeConfig(user?.uid ?? 'local-user', next).catch(() => {});
   };
 
   const copyLevel = (lbl: string, val: number) => {
@@ -602,11 +863,11 @@ function TerminalWorkspace() {
 
   return (
     <div className="min-h-screen bg-[#070B12] text-slate-100 flex flex-col">
-      {/* Top Bar Contract: [Brand] — [2-Instrument Selector & Live Price] — [Auth / Refresh] */}
+      {/* Top Bar Contract: [Brand] â€” [2-Instrument Selector & Live Price] â€” [Auth / Refresh] */}
       <header className="border-b border-[#1B2538] bg-[#0B111C] px-4 py-2.5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-6">
           <span className="text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0">
-            UltimateAI — JINI
+            UltimateAI â€” JINI
           </span>
 
           {/* Strictly 2 Instruments Only: XAUUSD & BTCUSDT */}
@@ -620,7 +881,7 @@ function TerminalWorkspace() {
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              XAUUSD · Gold
+              XAUUSD Â· Gold
             </button>
             <button
               type="button"
@@ -631,7 +892,7 @@ function TerminalWorkspace() {
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              BTCUSDT · Bitcoin
+              BTCUSDT Â· Bitcoin
             </button>
           </div>
 
@@ -700,6 +961,38 @@ function TerminalWorkspace() {
           </div>
         )}
 
+        {feedIssue && (
+          <div className="mb-3 p-3 rounded border border-amber-500/40 bg-amber-950/25 text-xs text-amber-200">
+            <span className="font-semibold">WAIT - XM MT5 feed tidak valid.</span>{' '}
+            <span className="font-mono">{feedIssue}</span>
+            <span className="block mt-1 text-amber-300/80">
+              Tidak ada harga proxy/PAXG/Yahoo yang dipakai. Sinyal ditahan sampai feed broker
+              kembali LIVE dan fresh.
+            </span>
+          </div>
+        )}
+
+        {executionNotice && (
+          <div
+            className={`mb-3 p-3 rounded border text-xs flex items-center justify-between gap-2 ${
+              executionNotice.tone === 'ok'
+                ? 'border-emerald-500/40 bg-emerald-950/25 text-emerald-200'
+                : executionNotice.tone === 'error'
+                ? 'border-rose-500/40 bg-rose-950/25 text-rose-200'
+                : 'border-amber-500/40 bg-amber-950/25 text-amber-200'
+            }`}
+          >
+            <span>{executionNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setExecutionNotice(null)}
+              className="px-2 py-0.5 rounded border border-current text-[11px]"
+            >
+              Tutup
+            </button>
+          </div>
+        )}
+
         {!payload || !smc || !trade1d || !mtfDirection ? (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
             <div className="lg:col-span-2 h-[540px] bg-[#0B111C] border border-[#1B2538] rounded-md animate-pulse" />
@@ -713,6 +1006,9 @@ function TerminalWorkspace() {
               instrument={instrument}
               externalFactors={payload.externalFactors}
               smc={smc}
+              trade1d={trade1d}
+              mtfDirection={mtfDirection}
+              paperPositions={paperPositions}
               onOpenAuditTab={() => setActiveTab('BACKTEST_AUDIT')}
               onOpenBacktestTab={() => setActiveTab('FORECAST_LOG')}
             />
@@ -764,7 +1060,7 @@ function TerminalWorkspace() {
                 </div>
 
                 <span className="text-[11px] text-slate-400 font-sans">
-                  Klik level untuk salin · Sinyal chart tidak berubah
+                  Klik level untuk salin Â· Sinyal chart tidak berubah
                 </span>
               </div>
 
@@ -781,6 +1077,16 @@ function TerminalWorkspace() {
                 changePct={payload.changePct}
                 feedHealth={feedHealth}
                 lastMarketTimeIso={payload.lastMarketTimeIso}
+                paperPositions={paperPositions}
+              />
+
+              <AccountPositionsPanel instrument={instrument} />
+
+              <PaperPositionsPanel
+                instrument={instrument}
+                positions={paperPositions}
+                bid={payload.bidPrice}
+                ask={payload.askPrice}
               />
 
               {/* Bottom Tabs */}
@@ -807,7 +1113,7 @@ function TerminalWorkspace() {
               trade1d={trade1d}
               mtfDirection={mtfDirection}
               todayLockedRecord={todayLockedRecord}
-              isSignedIn={Boolean(user)}
+              isSignedIn={true}
               isLocking={isLocking}
               lockMessage={lockMessage}
               onLockPreLondon={handleLockPreLondon}
@@ -819,10 +1125,13 @@ function TerminalWorkspace() {
 
       <footer className="border-t border-[#162032] bg-[#090E17] px-4 py-2 text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2">
         <span>
-          UltimateAI — JINI Daily Market Direction · Instrumen Terkunci: XAUUSD & BTCUSDT
+          UltimateAI â€” JINI Daily Market Direction
+          <span className="text-slate-600"> Â· </span>
+          Instrumen Terkunci: XAUUSD &amp; BTCUSDT
         </span>
         <span>
-          Alat riset pasar kuantitatif. Bukan saran keuangan; seluruh keluaran berbasis data aktual yang tersedia.
+          Alat riset pasar kuantitatif, bukan saran keuangan. Semua keluaran hanya berdasarkan data aktual
+          yang tersedia; data yang tidak tersedia ditandai jelas, bukan disimulasikan.
         </span>
       </footer>
     </div>

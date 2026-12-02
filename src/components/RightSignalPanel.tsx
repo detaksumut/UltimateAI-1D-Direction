@@ -88,14 +88,6 @@ export const RightSignalPanel: React.FC<Props> = ({
     DATA_UNAVAILABLE: 'DATA UNAVAILABLE',
   };
 
-  const conditionBadgeClass = (cond: MarketDirectionSummary['signalContext']['signalCondition']) => {
-    if (cond === 'ACTIVE') return 'border-emerald-500/40 bg-emerald-950/35 text-emerald-300';
-    if (cond === 'PULLBACK') return 'border-amber-500/40 bg-amber-950/30 text-amber-300';
-    if (cond === 'COUNTER-TREND') return 'border-sky-500/40 bg-sky-950/35 text-sky-300';
-    if (cond === 'INVALIDATED') return 'border-rose-500/40 bg-rose-950/35 text-rose-300';
-    return 'border-slate-600/50 bg-slate-900/70 text-slate-300';
-  };
-
   const cycleLabelMap: Record<Trade1DSignalResult['cycleStage'], string> = {
     HISTORICAL_PREP: '1. Historical Prep',
     ASIA_ACCUMULATION: '2. Asia Session',
@@ -181,13 +173,13 @@ export const RightSignalPanel: React.FC<Props> = ({
               <span className="text-emerald-300 font-semibold">{smc.riskReward ?? '—'}</span>
             </div>
             <div>
-              <span className="text-[10px] text-slate-400 block">Target 1</span>
+              <span className="text-[10px] text-slate-400 block">TP N (Normal)</span>
               <span className="text-emerald-400 font-semibold">
                 {smc.takeProfit1 !== null ? smc.takeProfit1.toFixed(dec) : '—'}
               </span>
             </div>
             <div>
-              <span className="text-[10px] text-slate-400 block">Target 2</span>
+              <span className="text-[10px] text-slate-400 block">TP E (Ekstrem)</span>
               <span className="text-emerald-400 font-semibold">
                 {smc.takeProfit2 !== null ? smc.takeProfit2.toFixed(dec) : '—'}
               </span>
@@ -651,59 +643,6 @@ export const RightSignalPanel: React.FC<Props> = ({
             </div>
           </div>
         )}
-
-        {/* Signal Alignment Context: Main Trend vs Short-Term Price Action */}
-        <div className="bg-[#080D16] border border-[#162032] rounded p-2.5 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold text-slate-300">KONTEKS PERGERAKAN & SINYAL</span>
-            <span
-              className={`px-2 py-0.5 text-[10px] font-mono font-bold rounded border whitespace-nowrap ${conditionBadgeClass(
-                mtfDirection.signalContext.signalCondition
-              )}`}
-            >
-              {mtfDirection.signalContext.signalCondition}
-            </span>
-          </div>
-          <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono tabular-nums">
-            <div className="bg-[#0B111C] border border-[#162032] rounded px-2 py-1">
-              <div className="text-[10px] text-slate-500">Arah Utama (D1/H4)</div>
-              <div className={`font-semibold ${dirColor(mtfDirection.signalContext.mainDirection)}`}>
-                {mtfDirection.signalContext.mainDirection}
-              </div>
-            </div>
-            <div className="bg-[#0B111C] border border-[#162032] rounded px-2 py-1">
-              <div className="text-[10px] text-slate-500">Jangka Pendek (M5/M15)</div>
-              <div className={`font-semibold ${dirColor(mtfDirection.signalContext.shortTermDirection)}`}>
-                {mtfDirection.signalContext.shortTermDirection}
-              </div>
-            </div>
-            <div className="bg-[#0B111C] border border-[#162032] rounded px-2 py-1 col-span-2 flex items-center justify-between gap-2">
-              <span className="text-[10px] text-slate-400">Perilaku Harga</span>
-              <span className="text-slate-100 font-semibold text-right">
-                {mtfDirection.signalContext.currentPriceBehavior}
-              </span>
-            </div>
-            <div className="bg-[#0B111C] border border-[#162032] rounded px-2 py-1 col-span-2 flex items-center justify-between gap-2">
-              <span className="text-[10px] text-slate-400">Invalidasi Struktur</span>
-              <span
-                className={
-                  mtfDirection.signalContext.isInvalidated
-                    ? 'text-rose-400 font-bold'
-                    : 'text-rose-300 font-semibold'
-                }
-              >
-                {mtfDirection.signalContext.invalidationLevel !== null
-                  ? `${mtfDirection.signalContext.invalidationLevel.toFixed(dec)}${
-                      mtfDirection.signalContext.isInvalidated ? ' (TERTEMBUS)' : ''
-                    }`
-                  : '—'}
-              </span>
-            </div>
-          </div>
-          <p className="text-[11px] text-slate-300 leading-relaxed">
-            {mtfDirection.signalContext.biasReason}
-          </p>
-        </div>
 
         {/* MULTI-TIMEFRAME DIRECTION SCAN (D1, H4, H2, H1, M45, M30, M15, M5) */}
         <div>
